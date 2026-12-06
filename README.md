@@ -3,9 +3,10 @@
 > Maintained by **IMPORTADORA HELLBAM S.A.** · Open-source Linux DRM/KMS driver under GPL-2.0.
 
 Linux DRM driver for **MacroSilicon MS9132 / MS9133 / MS9135** USB display chips
-(`lsusb`: **`345f:9132` / `345f:9133` "MS USB Video"**), based on MacroSilicon's
-**official GPL-2.0 source code**, fixed to build and run on **modern kernels
-(6.8 → 7.2+)** and packaged for **DKMS**.
+(`lsusb`: **`345f:9132` / `345f:9133` / `345f:9135` "MS USB Video"**) and
+**MS912C** (`534d:6021`), based on MacroSilicon's **official GPL-2.0 source
+code**, fixed to build and run on **modern kernels (6.8 → 7.2+)** and packaged
+for **DKMS**.
 
 These chips power countless **brandless "lightweight" portable USB monitors** and
 **Chinese dual-screen / tri-screen laptop extenders** sold on AliExpress, Temu,
@@ -39,6 +40,23 @@ Typical symptoms before installing this driver:
   or shows corrupted/magenta images. This driver fixes that: the official enable
   sequence keeps the video output muted until the first frame has been transferred,
   which the dual-screen (MS9133-family) firmware requires.
+
+## Supported hardware & ecosystem
+
+Any display device exposing USB IDs **`345f:9132`**, **`345f:9133`**, **`345f:9135`**, or **`534d:6021`** (`MS912x` / `MS913x` USB Display family) is supported across up to **4 simultaneous pipelines** per host:
+
+- **Portable USB monitors & dual/tri-screen laptop extenders** — Brandless "lightweight" 13"–16" portable displays and clip-on dual/tri-screen extenders (`1920×1080@60`, mirror or extend).
+  - **How "single-cable USB-C" dual extenders work:** Most dual-screen extenders only use a MacroSilicon USB chip for **one** of the two panels (carried over standard USB 2.0/3.0 data), while the other panel expects native **USB-C DisplayPort Alt Mode** (or a separate HDMI / Mini-HDMI cable). If your laptop's USB-C port is **data-only** (no DP Alt Mode) and you have no free HDMI port, you can still drive both screens over USB by pairing the second screen's HDMI input with a USB→HDMI adapter.
+  - **Auxiliary power (`PD`):** Driving two panels from a single 5 V laptop USB port can trigger VBUS brownouts (momentary disconnects when the second panel wakes). Connect an external 5 V / USB-PD power supply to the monitor's `PD` / power-only port if you notice resets.
+- **USB 3.0 / 2.0 → HDMI and USB → VGA adapters (monitors & TVs)** — Generic dongles used to add extra monitors or connect a PC/laptop to a **TV**. Video output to TVs works out of the box; HDMI audio embedding (`HDMI_TX_SHELL` / ALSA integration) is currently under investigation in [Issue #3](https://github.com/bambinounos/ms91xx-linux-drm/issues/3) (for MS912C VGA dongles, see [docs/MS912C-VGA.md](docs/MS912C-VGA.md)).
+- **Mini-projectors with "USB Display" input** — Budget portable projectors that integrate a MacroSilicon USB-to-internal-video bridge alongside HDMI (often advertised as direct USB screen mirroring/extension on Windows).
+- **Auxiliary 5"–10" USB LCD panels** — Small secondary status/dashboard displays (`1024×600`, `1280×800`, `800×600`, etc.) for mini-PCs, PC cases, and SBCs/Raspberry Pi using standard VESA/CEA modes or custom timings stored in the chip's on-board SPI flash (`custom_mode=`).
+
+### Current scope & limitations
+
+- **Ultra-small non-standard sub-displays:** Tiny AIO liquid-cooler heads or case screens with unusual fixed geometries (e.g. `320×240`, round `480×480`) that are neither in the driver's VESA/CEA mode tables nor programmed into the chip's SPI flash custom timings are not yet supported out of the box.
+- **Native 4K resolutions:** Even on `MS9133` / `MS9135` silicon advertised as 2K/4K-capable, the vendor USB HAL currently caps the transfer buffer (`USB_HAL_BUF_SIZE`) at **8 MiB**, limiting practical output to Full HD (`1920×1080@60`) / 2K modes.
+- **HDMI → USB video *capture* cards (`MS2109` / `MS2130`):** Those MacroSilicon chips are video *input* devices (for capturing consoles/cameras) and are already supported natively by the Linux kernel's built-in `uvcvideo` driver — they do not need this DRM display driver.
 
 ## Install (DKMS, recommended)
 
@@ -160,11 +178,10 @@ GPL-2.0 (same as the original MacroSilicon code). See [LICENSE](LICENSE).
 ## Guía rápida en español
 
 Driver Linux mantenido por **IMPORTADORA HELLBAM S.A.** para los chips
-**MacroSilicon MS9132/MS9133/MS9135** (`lsusb`: `345f:9132` / `345f:9133`) y
-**MS912C** (`534d:6021`) que usan las **pantallas portátiles chinas sin marca**
-y los **monitores duales para laptop** ("dual screen", "lightweight monitor").
-Basado en el código **oficial GPL-2.0 del fabricante**, corregido para kernels
-modernos (6.8 → 7.2+, Wayland y X11, modos espejo y extendido).
+**MacroSilicon MS9132/MS9133/MS9135** (`lsusb`: `345f:9132`, `345f:9133`,
+`345f:9135`) y **MS912C** (`534d:6021`). Basado en el código **oficial GPL-2.0
+del fabricante**, corregido para kernels modernos (6.8 → 7.2+, Wayland y X11,
+modos espejo y extendido, hasta 4 pantallas USB simultáneas).
 
 ```sh
 git clone https://github.com/bambinounos/ms91xx-linux-drm.git
@@ -172,7 +189,16 @@ cd ms91xx-linux-drm
 sudo ./dkms-install.sh
 ```
 
-Conecta la pantalla y listo: aparece como un monitor más. Consejos: nunca hagas
-`rmmod usbdisp_drm` (bug del fabricante: para recargar, reinicia); si la pantalla
-queda solo con el LED rojo y no aparece en `lsusb`, desconéctala de todo ~2
-minutos y vuelve a conectarla.
+Conecta la pantalla y listo: aparece como un monitor más.
+
+### Dispositivos cubiertos y alcance actual
+
+- **Monitores portátiles USB y extensores duales/triples para laptop:** En la mayoría de monitores duales de "un solo cable USB-C", un panel usa el chip MacroSilicon por datos USB y el otro usa **DisplayPort Alt Mode** nativo (o entrada HDMI/Mini-HDMI). Si el puerto USB-C de tu laptop es solo de datos, puedes encender el segundo panel por HDMI o con un adaptador USB→HDMI adicional. Si ambas pantallas se reinician al encender por caída de voltaje en un solo puerto de 5 V, conecta alimentación externa al puerto **`PD`** del monitor.
+- **Adaptadores USB → HDMI y USB → VGA (monitores y televisores):** El video hacia monitores y TVs funciona directamente (para adaptadores VGA MS912C revisa [docs/MS912C-VGA.md](docs/MS912C-VGA.md); el audio embebido por HDMI hacia TVs está en investigación en el [Issue #3](https://github.com/bambinounos/ms91xx-linux-drm/issues/3)).
+- **Miniproyectores con entrada "USB Display"** y **pantallas auxiliares USB de 5"–10"** (`1024×600`, `1280×800`, `800×600`, etc.) con modos VESA/CEA o timings guardados en la memoria flash del chip.
+- **Fuera de alcance por ahora:** micropantallas de refrigeración líquida/gabinete con resoluciones atípicas no estándar (`320×240`, `480×480` redondas sin timings en flash), salida **4K nativa** (limitada actualmente por el buffer `USB_HAL_BUF_SIZE` de 8 MiB; 1080p@60 funciona completo) y capturadoras de video HDMI→USB (`MS2109`/`MS2130`, que son de entrada y ya funcionan nativamente con `uvcvideo`).
+
+### Consejos rápidos
+
+- Nunca ejecutes `rmmod usbdisp_drm` en caliente (bug heredado del código base del fabricante; para recargar el módulo, reinicia).
+- Si la pantalla queda solo con el LED rojo y no aparece en `lsusb`, desconéctala de todos los cables y fuentes de energía durante ~2 minutos y vuelve a conectarla.
