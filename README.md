@@ -1,5 +1,7 @@
 # MacroSilicon MS91xx Linux DRM driver (modern-kernel fork)
 
+> Maintained by **IMPORTADORA HELLBAM S.A.** · Open-source Linux DRM/KMS driver under GPL-2.0.
+
 Linux DRM driver for **MacroSilicon MS9132 / MS9133 / MS9135** USB display chips
 (`lsusb`: **`345f:9132` / `345f:9133` "MS USB Video"**), based on MacroSilicon's
 **official GPL-2.0 source code**, fixed to build and run on **modern kernels
@@ -144,9 +146,10 @@ The protocol/init logic is **untouched** — it is exactly the manufacturer's co
 - **[rhgndf/ms912x](https://github.com/rhgndf/ms912x)** and contributors — the
   reverse-engineering work that kept these devices alive on Linux for years and
   whose issue tracker pointed the way here.
-- Modern-kernel fixes and DKMS packaging: this fork (debugged live against a real
-  dual-screen MS9132/MS9133 device, including USB protocol captures of the
-  Windows driver).
+- **IMPORTADORA HELLBAM S.A.** and community contributors — modern-kernel ports
+  (6.8 → 7.2+), Wayland/Mutter atomic KMS fixes, multi-adapter support, and DKMS
+  packaging (debugged live against real dual-screen MS9132/MS9133 hardware,
+  including USB protocol captures of the Windows driver).
 
 ## License
 
@@ -156,11 +159,12 @@ GPL-2.0 (same as the original MacroSilicon code). See [LICENSE](LICENSE).
 
 ## Guía rápida en español
 
-Driver Linux para los chips **MacroSilicon MS9132/MS9133** (`lsusb`: `345f:9132`)
-que usan las **pantallas portátiles chinas sin marca** y los **monitores duales
-para laptop** ("dual screen", "lightweight monitor"). Es el código **oficial GPL
-del fabricante**, corregido para kernels modernos (probado en Ubuntu 24.04 con
-kernel 6.17, GNOME Wayland, modos espejo y extendido).
+Driver Linux mantenido por **IMPORTADORA HELLBAM S.A.** para los chips
+**MacroSilicon MS9132/MS9133/MS9135** (`lsusb`: `345f:9132` / `345f:9133`) y
+**MS912C** (`534d:6021`) que usan las **pantallas portátiles chinas sin marca**
+y los **monitores duales para laptop** ("dual screen", "lightweight monitor").
+Basado en el código **oficial GPL-2.0 del fabricante**, corregido para kernels
+modernos (6.8 → 7.2+, Wayland y X11, modos espejo y extendido).
 
 ```sh
 git clone https://github.com/bambinounos/ms91xx-linux-drm.git

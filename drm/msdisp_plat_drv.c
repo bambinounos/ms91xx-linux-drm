@@ -264,5 +264,6 @@ module_init(msdisp_init);
 module_exit(msdisp_exit);
 
 MODULE_VERSION(MOD_VER);
+MODULE_AUTHOR("MacroSilicon Technology Co., Ltd. / IMPORTADORA HELLBAM S.A.");
 MODULE_DESCRIPTION("MacroSilicon USB Display DRM Driver");
 MODULE_LICENSE("GPL");
