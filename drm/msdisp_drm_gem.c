@@ -533,8 +533,8 @@ struct drm_gem_object *msdisp_drm_prime_import_sg_table(struct drm_device *dev,
 	int npages;
 
 	obj = msdisp_drm_gem_alloc_object(dev, attach->dmabuf->size);
-	if (IS_ERR(obj))
-		return ERR_CAST(obj);
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
 
 	npages = DIV_ROUND_UP(attach->dmabuf->size, PAGE_SIZE);
 #if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
