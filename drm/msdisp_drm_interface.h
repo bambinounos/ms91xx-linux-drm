@@ -34,4 +34,7 @@ int msdisp_drm_unregister_usb_hal(struct drm_device* drm, int pipeline_index);
 struct kfifo* msdisp_drm_get_kfifo(struct drm_device* drm, int pipeline_index);
 int msdisp_drm_get_pipeline_global_id(struct drm_device* drm, int pipeline_index);
 struct kobject* msdisp_drm_get_pipeline_kobject(struct drm_device* drm, int pipeline_index);
+int msdisp_drm_suspend(struct drm_device* drm);
+int msdisp_drm_resume(struct drm_device* drm);
+void msdisp_drm_mark_connector_refresh(struct drm_device* drm, int pipeline_index);
 #endif

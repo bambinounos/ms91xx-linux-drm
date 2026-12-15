@@ -24,6 +24,7 @@
 #include <linux/mm_types.h>
 #include <linux/usb.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/semaphore.h>
 #include <linux/wait.h>
 #include <linux/completion.h>
@@ -84,6 +85,71 @@ static struct fourcc_format_desc g_support_arr[] = {
 };
 
 static int g_support_num = (sizeof(g_support_arr) / sizeof(struct fourcc_format_desc));
+
+/* Enqueue complete 20-byte usb_hal_event records atomically.
+ * A 1024-byte byte-stream kfifo holds 51 * 20 = 1020 bytes with 4 trailing
+ * bytes left over; calling raw kfifo_in() when full writes a truncated 4-byte
+ * fragment and permanently misaligns every subsequent kfifo_out() read. */
+int usb_hal_queue_event(struct usb_hal_dev* usb_dev, const struct usb_hal_event* event)
+{
+    unsigned long flags;
+    const unsigned int rec_size = sizeof(*event);
+    struct usb_hal_event dropped;
+    int queued = 0;
+
+    if (!usb_dev || !usb_dev->fifo || !event) {
+        return -EINVAL;
+    }
+
+    spin_lock_irqsave(&usb_dev->fifo_lock, flags);
+    if (USB_HAL_EVENT_TYPE_UPDATE == event->base.type) {
+        /* Keep headroom for ENABLE/DISABLE control transitions; desktop_buf
+         * already holds the newest frame pixels, so coalescing extra UPDATE
+         * notifications when the queue is nearly full loses no image data. */
+        if (kfifo_avail(usb_dev->fifo) >= 4 * rec_size) {
+            (void)kfifo_in(usb_dev->fifo, event, rec_size);
+            queued = 1;
+        }
+    } else {
+        while (kfifo_avail(usb_dev->fifo) < rec_size &&
+               kfifo_len(usb_dev->fifo) >= rec_size) {
+            if (!kfifo_out(usb_dev->fifo, &dropped, rec_size))
+                break;
+        }
+        if (kfifo_avail(usb_dev->fifo) >= rec_size) {
+            (void)kfifo_in(usb_dev->fifo, event, rec_size);
+            queued = 1;
+        }
+    }
+    spin_unlock_irqrestore(&usb_dev->fifo_lock, flags);
+
+    return queued ? 0 : -ENOSPC;
+}
+
+int usb_hal_dequeue_event(struct usb_hal_dev* usb_dev, struct usb_hal_event* event)
+{
+    unsigned long flags;
+    const unsigned int rec_size = sizeof(*event);
+    unsigned int out_len = 0;
+
+    if (!usb_dev || !usb_dev->fifo || !event) {
+        return 0;
+    }
+
+    spin_lock_irqsave(&usb_dev->fifo_lock, flags);
+    if (kfifo_len(usb_dev->fifo) >= rec_size) {
+        out_len = kfifo_out(usb_dev->fifo, event, rec_size);
+        if (out_len != rec_size) {
+            kfifo_reset(usb_dev->fifo);
+            out_len = 0;
+        }
+    } else if (!kfifo_is_empty(usb_dev->fifo)) {
+        kfifo_reset(usb_dev->fifo);
+    }
+    spin_unlock_irqrestore(&usb_dev->fifo_lock, flags);
+
+    return (out_len == rec_size) ? 1 : 0;
+}
 
 int usb_hal_get_hpd_status(struct usb_hal* hal, u32* status)
 {
@@ -251,7 +317,17 @@ int usb_hal_enable(struct usb_hal* hal, struct usb_hal_video_mode* mode, u32 fou
         return -EINVAL;
     }
 
+    mutex_lock(&usb_dev->usb_buf.mutex);
+    if (usb_dev->mode.width != mode->width ||
+        usb_dev->mode.height != mode->height) {
+        usb_dev->has_valid_frame = false;
+        mutex_lock(&usb_dev->cursor_buf.mutex);
+        usb_dev->old_cursor_buf.valid = false;
+        mutex_unlock(&usb_dev->cursor_buf.mutex);
+    }
     usb_dev->mode = *mode;
+    usb_dev->drm_enabled = true;
+    mutex_unlock(&usb_dev->usb_buf.mutex);
 
     desc = usb_hal_find_desc(fourcc);
     usb_dev->color_out = ((desc->bpp > 16) ? USB_HAL_COLOR_FORMAT_RGB888 : USB_HAL_COLOR_FORMAT_RGB565);
@@ -271,7 +347,7 @@ int usb_hal_enable(struct usb_hal* hal, struct usb_hal_video_mode* mode, u32 fou
     event.para.enable.color_in = color_in;
     event.para.enable.color_out = usb_dev->color_out;
 
-    kfifo_in(usb_dev->fifo, &event, sizeof(event));
+    usb_hal_queue_event(usb_dev, &event);
 	wake_up_interruptible(&usb_dev->wait_queue);
 	up(&usb_dev->sema);
 
@@ -288,10 +364,14 @@ int usb_hal_disable(struct usb_hal* hal)
 
     usb_dev = (struct usb_hal_dev*)hal->private;
 
+    mutex_lock(&usb_dev->usb_buf.mutex);
+    usb_dev->drm_enabled = false;
+    mutex_unlock(&usb_dev->usb_buf.mutex);
+
     memset(&event, 0, sizeof(event));
     event.base.type = USB_HAL_EVENT_TYPE_DISABLE;
 	event.base.length =  sizeof(event);
-    kfifo_in(usb_dev->fifo, &event, sizeof(event));
+    usb_hal_queue_event(usb_dev, &event);
 	wake_up_interruptible(&usb_dev->wait_queue);
 	up(&usb_dev->sema);
 
@@ -564,13 +644,11 @@ int usb_hal_update_frame(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 f
     usb_dev = (struct usb_hal_dev*)hal->private;
     udev = usb_dev->udev;
 
-    if (usb_dev->state != USB_HAL_DEV_STATE_ENABLED) {
-        usb_dev->stat.state_error++;
-        return -EPERM;
-    }
-
     usb_buf = &usb_dev->usb_buf;
     desc = usb_hal_find_desc(fourcc);
+    if (!desc) {
+        return -EINVAL;
+    }
 
     start_time = ktime_get();
     if (try_lock) {
@@ -587,6 +665,18 @@ int usb_hal_update_frame(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 f
         }
     } else {
         mutex_lock(&usb_buf->mutex);
+    }
+
+    /* Accept and cache scanout frames as soon as DRM has enabled the pipeline
+     * (usb_dev->drm_enabled), even while the async USB_HAL_EVENT_TYPE_ENABLE
+     * sequence (~150-200 ms) is still running in the HAL kthread. Rejecting
+     * frames here with -EPERM dropped the lockscreen/unlock framebuffer upon
+     * waking from inactivity suspend, leaving desktop_buf stuck on the
+     * pre-suspend black DPMS fade-out frame. */
+    if (!usb_dev->drm_enabled && usb_dev->state != USB_HAL_DEV_STATE_ENABLED) {
+        usb_dev->stat.state_error++;
+        mutex_unlock(&usb_buf->mutex);
+        return -EPERM;
     }
     
     if (USB_HAL_COLOR_FORMAT_RGB == desc->color_fmt) {
@@ -626,6 +716,7 @@ int usb_hal_update_frame(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 f
     }
 
     usb_dev->desktop_buf.len = cpy_len;
+    usb_dev->has_valid_frame = true;
 	mutex_lock(&usb_dev->cursor_buf.mutex);
 	usb_dev->old_cursor_buf.valid = false;
 	mutex_unlock(&usb_dev->cursor_buf.mutex);
@@ -635,7 +726,7 @@ int usb_hal_update_frame(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 f
     event.base.type = USB_HAL_EVENT_TYPE_UPDATE;
     event.base.length = sizeof(event);
     event.para.update.len = cpy_len;
-    kfifo_in(usb_dev->fifo, &event, sizeof(event));
+    usb_hal_queue_event(usb_dev, &event);
 	wake_up_interruptible(&usb_dev->wait_queue);
 	up(&usb_dev->sema);
 
@@ -684,7 +775,7 @@ int usb_hal_cursor_set(struct usb_hal* hal, u8* buf)
 			memset(&event, 0, sizeof(event));
 			event.base.type = USB_HAL_EVENT_TYPE_UPDATE;
 			event.base.length = sizeof(event);
-			kfifo_in(usb_dev->fifo, &event, sizeof(event));
+			usb_hal_queue_event(usb_dev, &event);
 			wake_up_interruptible(&usb_dev->wait_queue);
 			up(&usb_dev->sema);
 		}
@@ -1260,9 +1351,11 @@ struct usb_hal* usb_hal_init(struct usb_interface *interface, const struct usb_d
 
     mutex_init(&usb_dev->usb_buf.mutex);
     mutex_init(&usb_dev->cursor_buf.mutex);
+    spin_lock_init(&usb_dev->fifo_lock);
     
     sema_init(&usb_dev->sema, 1);
     init_waitqueue_head(&usb_dev->wait_queue);
+    init_waitqueue_head(&usb_dev->suspend_wq);
     init_completion(&usb_dev->thread_done);
 
     memset(name, 0, 32);
@@ -1439,4 +1532,66 @@ void usb_hal_read_custom_timing(struct usb_hal* hal)
 
     hal->detail_count = count;
     memcpy(hal->misc_timing, timing, sizeof(timing));
+}
+
+void usb_hal_suspend(struct usb_hal* hal)
+{
+    struct usb_hal_dev* usb_dev;
+
+    if (!hal || !hal->private) {
+        return;
+    }
+
+    usb_dev = (struct usb_hal_dev*)hal->private;
+    WRITE_ONCE(usb_dev->thread_suspended, 0);
+    WRITE_ONCE(usb_dev->bus_status, MS9132_USB_BUS_STATUS_SUSPEND);
+    wake_up_interruptible(&usb_dev->wait_queue);
+    wait_event_timeout(usb_dev->suspend_wq,
+                       READ_ONCE(usb_dev->thread_suspended) ||
+                       !usb_dev->thread_run_flag,
+                       msecs_to_jiffies(3000));
+
+    mutex_lock(&usb_dev->usb_buf.mutex);
+    usb_dev->state = USB_HAL_DEV_STATE_DISABLED;
+    usb_dev->first_buf_send = 0;
+    mutex_unlock(&usb_dev->usb_buf.mutex);
+}
+
+void usb_hal_resume(struct usb_hal* hal, bool is_reset)
+{
+    struct usb_hal_dev* usb_dev;
+    struct usb_device* udev;
+
+    if (!hal || !hal->private) {
+        return;
+    }
+
+    usb_dev = (struct usb_hal_dev*)hal->private;
+    udev = usb_dev->udev;
+
+    if (is_reset) {
+        usb_hal_init_gpio(hal);
+        usb_hal_resume_gpio(hal);
+    }
+
+    /* Re-apply video port selection (including any port_type= or sysfs override)
+     * and port-specific registers in case volatile XDATA state reset across
+     * system suspend or USB port reset. */
+    (void)usb_dev->hal_dev->funcs->xdata_write_byte(udev,
+            MS9132_XDATA_REG_VIDEO_PORT, hal->port_type);
+    (void)usb_dev->hal_dev->funcs->init_dev(udev, hal->chip_id,
+            hal->port_type, hal->sdram_type);
+
+    mutex_lock(&usb_dev->usb_buf.mutex);
+    usb_dev->state = USB_HAL_DEV_STATE_DISABLED;
+    usb_dev->first_buf_send = 0;
+    usb_dev->rect[0].left = 0;
+    usb_dev->rect[0].top = 0;
+    usb_dev->rect[0].right = usb_dev->mode.width;
+    usb_dev->rect[0].bottom = usb_dev->mode.height;
+    usb_dev->rect[1] = usb_dev->rect[0];
+    mutex_unlock(&usb_dev->usb_buf.mutex);
+
+    WRITE_ONCE(usb_dev->bus_status, MS9132_USB_BUS_STATUS_NORMAL);
+    wake_up_interruptible(&usb_dev->wait_queue);
 }

@@ -119,9 +119,7 @@ void msdisp_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 #endif
 )
 {
-	if (crtc->state->active){
-		msdisp_crtc_update_event(crtc);
-	}
+	msdisp_crtc_update_event(crtc);
 }
 
 int msdisp_drm_crtc_atomic_check(struct drm_crtc *crtc, 
@@ -171,13 +169,14 @@ void msdisp_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct drm_display_mode *mode = &crtc_state->mode;
 	struct msdisp_drm_pipeline* pipeline;
 	struct msdisp_usb_hal* usb_hal;
+	u32 fb_format = fb ? fb->format->format : DRM_FORMAT_XRGB8888;
     int width, height, rate;
 
 	drm_crtc_vblank_on(crtc);
-	msdisp_crtc_update_event(crtc);
 
     dev_info(dev->dev, "enable: pid=%d comm=%s\n", task_pid_nr(current), current->comm);
-	dev_info(dev->dev, "fb size:width:%d height:%d mode size:width:%d height:%d\n", fb->width, fb->height, mode->hdisplay, mode->vdisplay);
+	if (fb)
+		dev_info(dev->dev, "fb size:width:%d height:%d mode size:width:%d height:%d\n", fb->width, fb->height, mode->hdisplay, mode->vdisplay);
 	pipeline = get_pipeline_by_crtc(crtc);
 	mutex_lock(&pipeline->hal_lock);
 	usb_hal = pipeline->usb_hal;
@@ -193,13 +192,16 @@ void msdisp_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 	pipeline->drm_width = width;
 	pipeline->drm_height = height;
 	pipeline->drm_rate = rate;
-	pipeline->drm_fb_format = fb->format->format;
+	pipeline->drm_fb_format = fb_format;
 	pipeline->drm_status = MSDISP_DRM_STATUS_ENABLE;
 
-    usb_hal->funcs->enable(usb_hal, width, height, rate, fb->format->format);
-    dev_info(dev->dev, "enable event:format=0x%x width=%d height=%d rate=%d\n", fb->format->format, width, height, rate);
+    usb_hal->funcs->enable(usb_hal, width, height, rate, fb_format);
+    dev_info(dev->dev, "enable event:format=0x%x width=%d height=%d rate=%d\n", fb_format, width, height, rate);
 out:
 	mutex_unlock(&pipeline->hal_lock);
+#if KERNEL_VERSION(5, 7, 0) > LINUX_VERSION_CODE
+	msdisp_crtc_update_event(crtc);
+#endif
 }
 
 void msdisp_drm_crtc_atomic_disable(struct drm_crtc *crtc, 
@@ -706,6 +708,33 @@ static struct drm_crtc* msdisp_drm_crtc_init(struct drm_device *dev, int pipe_id
 	return crtc;
 }
 
+static void msdisp_drm_atomic_commit_tail(struct msdisp_atomic_state *old_state)
+{
+	struct drm_device *dev = old_state->dev;
+
+	/* Enable CRTCs before committing active planes so usb_hal_enable()
+	 * marks the pipeline enabled and updates mode geometry prior to
+	 * msdisp_drm_plane_atomic_update() copying the initial/wakeup scanout
+	 * framebuffer. Skip drm_atomic_helper_wait_for_vblanks(): all GEM
+	 * scanout pixels have already been copied synchronously into
+	 * desktop_buf during commit_planes, and waiting on the software vblank
+	 * queue causes 100 ms stalls and kernel WARN_ON timeouts whenever a
+	 * nonblocking page flip races with DPMS blanking or system suspend. */
+	drm_atomic_helper_commit_modeset_disables(dev, old_state);
+	drm_atomic_helper_commit_modeset_enables(dev, old_state);
+	drm_atomic_helper_commit_planes(dev, old_state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+#if KERNEL_VERSION(5, 7, 0) <= LINUX_VERSION_CODE
+	drm_atomic_helper_fake_vblank(old_state);
+#endif
+	drm_atomic_helper_commit_hw_done(old_state);
+	drm_atomic_helper_cleanup_planes(dev, old_state);
+}
+
+static const struct drm_mode_config_helper_funcs msdisp_drm_mode_config_helpers = {
+	.atomic_commit_tail = msdisp_drm_atomic_commit_tail,
+};
+
 static const struct drm_mode_config_funcs msdisp_drm_mode_funcs = {
 	.fb_create = msdisp_drm_fb_user_fb_create,
 	.atomic_commit = drm_atomic_helper_commit,
@@ -738,6 +767,7 @@ int msdisp_drm_modeset_init(struct drm_device *dev)
 	//dev->mode_config.preferred_depth = 16;
 
 	dev->mode_config.funcs = &msdisp_drm_mode_funcs;
+	dev->mode_config.helper_private = &msdisp_drm_mode_config_helpers;
 
 	pipeline_cnt = msdisp_drm_get_pipeline_init_count();
 	for (i = 0; i < pipeline_cnt; i++) {

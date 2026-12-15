@@ -201,6 +201,8 @@ static int msdisp_drm_init(struct msdisp_drm_device *msdisp)
 	int ret = -ENOMEM;
 
 	mutex_init(&msdisp->pipeline_lock);
+	mutex_init(&msdisp->suspend_lock);
+	msdisp->suspend_depth = 0;
 	for (i = 0; i < msdisp->pipeline_cnt; i++) {
 		msdisp->pipeline[i].occupied = 0;
 		msdisp->pipeline[i].drm_status = MSDISP_DRM_STATUS_DISABLE;

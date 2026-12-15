@@ -14,6 +14,7 @@
 
 
 #include <linux/types.h>
+#include <linux/delay.h>
 #include <linux/usb.h>
 #include <linux/hid.h>
 #include <linux/printk.h>
@@ -244,18 +245,19 @@ static int ms9132_hid_report(struct usb_device*udev, int is_set, void* report, i
     u16 value;
     unsigned int pipe;
     int timeout;
-    int rtn;
+    int rtn = -EIO;
+    int attempt;
     u8* buf = NULL;
 
     buf = kmalloc(len, GFP_KERNEL);
     if (!buf) {
         return -ENOMEM; 
     }
-    memcpy(buf, report, len);
 #ifdef MSDISP_DEBUG    
-    if (is_set && (buf[0] == 0xa6)) {
+    if (is_set && (((u8*)report)[0] == 0xa6)) {
+        u8* dbg = (u8*)report;
         dev_info(&udev->dev,"buf:0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x 0x%02x\n",
-            buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+            dbg[0], dbg[1], dbg[2], dbg[3], dbg[4], dbg[5], dbg[6], dbg[7]);
     }
 #endif
 
@@ -267,8 +269,20 @@ static int ms9132_hid_report(struct usb_device*udev, int is_set, void* report, i
     value = MS9132_REQUEST_VALUE;
     index = MS9132_REQUEST_INTERFACE;
 
-    rtn = usb_control_msg(udev, pipe, req, req_type,
-        value, index, buf, len, timeout);
+    /* Retry transient control-pipe errors (e.g. -EPROTO / -ETIMEDOUT right as
+     * the on-chip 8051 MCU wakes from USB bus suspend), without delaying
+     * disconnect paths (-ENODEV / -ESHUTDOWN). */
+    for (attempt = 0; attempt < 3; attempt++) {
+        memcpy(buf, report, len);
+        rtn = usb_control_msg(udev, pipe, req, req_type,
+            value, index, buf, len, timeout);
+        if (rtn >= 0 ||
+            rtn == -ENODEV || rtn == -ESHUTDOWN ||
+            rtn == -ENOENT || rtn == -ECONNRESET) {
+            break;
+        }
+        msleep(20);
+    }
 
     if (rtn < 0) {
         u8* tmp = (u8*)report;
@@ -874,7 +888,7 @@ static s32 ms9132_event_enable(struct usb_device* udev, struct usb_hal_event* ev
 
 	msleep(50);
 
-    ms9132_set_power_enable(udev, 1);
+    rtn = ms9132_set_power_enable(udev, 1);
     if (rtn) {
         dev_err(&udev->dev, "set power failed! rtn = %d\n", rtn);
         return -1;

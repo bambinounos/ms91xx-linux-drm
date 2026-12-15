@@ -13,6 +13,7 @@
  */
  
 #include <linux/slab.h>
+#include <linux/delay.h>
 #include <linux/usb.h>
 #include <linux/kfifo.h>
 #include <linux/scatterlist.h>
@@ -86,15 +87,21 @@ static int usb_hal_dev_draw_cursor(struct usb_hal_dev* usb_dev)
 		end_row = cursor_buf->y2;
 		end_col = cursor_buf->x2;
 
-		//copy back the old mouse
-		pimage = usb_dev->desktop_buf.buf + start_row * img_stride + start_col * 4;
-		pold = cursor_buf->buf;
+		if (start_row >= 0 && start_col >= 0 &&
+		    end_row <= usb_dev->mode.height &&
+		    end_col <= usb_dev->mode.width &&
+		    start_row < end_row && start_col < end_col) {
+			//copy back the old mouse
+			pimage = usb_dev->desktop_buf.buf + start_row * img_stride + start_col * 4;
+			pold = cursor_buf->buf;
 
-		for (row = start_row; row < end_row; row++) {
-			memcpy(pimage, pold, (end_col - start_col) * 4);
-			pimage += img_stride;
-			pold += (end_col - start_col) * 4;
+			for (row = start_row; row < end_row; row++) {
+				memcpy(pimage, pold, (end_col - start_col) * 4);
+				pimage += img_stride;
+				pold += (end_col - start_col) * 4;
+			}
 		}
+		cursor_buf->valid = false;
 	}
 
 	//add new cursor if exist
@@ -511,7 +518,12 @@ static void usb_hal_dev_do_enable(struct usb_hal_dev* usb_dev, struct usb_hal_ev
 
     ret = hal_dev->funcs->event_proc(usb_dev->udev, event, hal->chip_id, hal->port_type, hal->sdram_type);
     if (ret) {
-        dev_err(&udev->dev, "hal dev enable event proc failed! ret=%d\n", ret);
+        dev_warn(&udev->dev, "hal dev enable event proc failed (ret=%d), retrying...\n", ret);
+        msleep(50);
+        ret = hal_dev->funcs->event_proc(usb_dev->udev, event, hal->chip_id, hal->port_type, hal->sdram_type);
+        if (ret) {
+            dev_err(&udev->dev, "hal dev enable event proc retry failed! ret=%d\n", ret);
+        }
     }
 
     ret = hal_dev->funcs->current_frame_index(udev, &frame_index);
@@ -523,8 +535,14 @@ static void usb_hal_dev_do_enable(struct usb_hal_dev* usb_dev, struct usb_hal_ev
 		usb_dev->frame_index = 0;
 	}
 
+	/* Force a full-screen upload into both chip SDRAM ping-pong buffers upon
+	 * (re-)enable so usb_hal_update_change_rects() cannot skip the initial
+	 * frame when post-resume desktop pixels match pre-suspend image_buf. */
+	mutex_lock(&usb_dev->usb_buf.mutex);
+	usb_hal_full_rects(usb_dev);
 	usb_dev->state = USB_HAL_DEV_STATE_ENABLED;
 	usb_dev->first_buf_send = 0;
+	mutex_unlock(&usb_dev->usb_buf.mutex);
 }
 
 static void usb_hal_dev_do_disable(struct usb_hal_dev* usb_dev, struct usb_hal_event* event)
@@ -568,28 +586,15 @@ static void usb_hal_dev_do_update(struct usb_hal_dev* usb_dev, struct urb* data_
         	dev_err(&udev->dev, "stop screen failed! rtn = %d\n", ret);
     	}
 
+		mutex_lock(&usb_dev->usb_buf.mutex);
 		usb_dev->first_buf_send = 1;
 		usb_hal_full_rects(usb_dev);
+		mutex_unlock(&usb_dev->usb_buf.mutex);
 		
 		dev_info(&udev->dev, "start video success!\n");
 	}
 out:
 	return;
-}
-
-void usb_hal_dev_state_unknown(struct usb_hal_dev* usb_dev, struct usb_hal_event* event)
-{
-	if (USB_HAL_EVENT_TYPE_ENABLE == event->base.type ) {
-		dev_info(&usb_dev->udev->dev, "event:%x width:%d height:%d\n", event->base.type, event->para.enable.width, \
-        event->para.enable.height);
-	}
-    
-	/* in unknown state, only process enable event*/
-	if (event->base.type != USB_HAL_EVENT_TYPE_ENABLE) {
-		return;
-	}
-
-    usb_hal_dev_do_enable(usb_dev, event);
 }
 
 #if 0
@@ -608,13 +613,31 @@ void usb_hal_dev_state_enable(struct usb_hal_dev* usb_dev, struct urb* data_urb,
 
 void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, unsigned char* zero_msg, int ep, struct kfifo* fifo)
 {
-    int len;
 	struct usb_hal_event event;
 	bool bupdate = false;
 	ktime_t current_time;
 	long timeout;
 	s64 elapsed_ms;
 	long remaining_ms;
+
+	/* When suspending, flush any pending DISABLE event while the USB
+	 * endpoint is still active, acknowledge quiescence to usb_hal_suspend(),
+	 * and sleep cleanly until usb_hal_resume() clears bus_status. */
+	if (READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND) {
+		while (usb_hal_dequeue_event(usb_dev, &event)) {
+			if (USB_HAL_EVENT_TYPE_DISABLE == event.base.type &&
+			    USB_HAL_DEV_STATE_ENABLED == usb_dev->state) {
+				usb_hal_dev_do_disable(usb_dev, &event);
+			}
+		}
+		WRITE_ONCE(usb_dev->thread_suspended, 1);
+		wake_up(&usb_dev->suspend_wq);
+		wait_event_interruptible(usb_dev->wait_queue,
+			READ_ONCE(usb_dev->bus_status) != MS9132_USB_BUS_STATUS_SUSPEND ||
+			!usb_dev->thread_run_flag);
+		WRITE_ONCE(usb_dev->thread_suspended, 0);
+		return;
+	}
 
 	/* Calculate remaining time until the next periodic idle refresh.
 	 * When idle, sleep in TASK_INTERRUPTIBLE (State S) instead of
@@ -633,36 +656,48 @@ void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, un
 		!kfifo_is_empty(fifo) ||
 		(1 == atomic_read(&usb_dev->mouse_moving)) ||
 		!usb_dev->thread_run_flag ||
-		MS9132_USB_BUS_STATUS_SUSPEND == usb_dev->bus_status,
+		READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND,
 		timeout);
 
-    // if usb will be suspend, not process, until usb resume
-	if ( MS9132_USB_BUS_STATUS_SUSPEND == usb_dev->bus_status) {
+	if (READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND) {
 		return;
 	}
 
 	// event received, proc event
-	while ((len = kfifo_out(fifo, &event, sizeof(event)) != 0)) {
-		switch (usb_dev->state) {
-			case USB_HAL_DEV_STATE_UNKNOWN:
-			case USB_HAL_DEV_STATE_DISABLED:
-				usb_hal_dev_state_unknown(usb_dev, &event);
-				break;
-
-			case USB_HAL_DEV_STATE_ENABLED:
-				if (USB_HAL_EVENT_TYPE_DISABLE == event.base.type) {
-					usb_hal_dev_do_disable(usb_dev, &event);
-				}
-
-				if (USB_HAL_EVENT_TYPE_UPDATE == event.base.type) {
+	while (usb_hal_dequeue_event(usb_dev, &event)) {
+		switch (event.base.type) {
+			case USB_HAL_EVENT_TYPE_ENABLE:
+				dev_info(&usb_dev->udev->dev, "event:%x width:%d height:%d\n",
+					 event.base.type, event.para.enable.width,
+					 event.para.enable.height);
+				usb_hal_dev_do_enable(usb_dev, &event);
+				if (READ_ONCE(usb_dev->has_valid_frame)) {
 					bupdate = true;
 				}
+				break;
+
+			case USB_HAL_EVENT_TYPE_DISABLE:
+				if (USB_HAL_DEV_STATE_ENABLED == usb_dev->state) {
+					usb_hal_dev_do_disable(usb_dev, &event);
+				} else {
+					usb_dev->state = USB_HAL_DEV_STATE_DISABLED;
+				}
+				bupdate = false;
+				break;
+
+			case USB_HAL_EVENT_TYPE_UPDATE:
+				if (USB_HAL_DEV_STATE_ENABLED == usb_dev->state) {
+					bupdate = true;
+				}
+				break;
+
+			default:
 				break;
 		}
 	}
 
 	if (USB_HAL_DEV_STATE_ENABLED != usb_dev->state) return;
-	if (!bupdate) {
+	if (!bupdate && READ_ONCE(usb_dev->has_valid_frame)) {
 		current_time = ktime_get();	
 		if (1 == atomic_cmpxchg(&usb_dev->mouse_moving, 1, 0)) {
 				bupdate = true;
@@ -671,7 +706,9 @@ void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, un
 		if (!bupdate) {
 			if ((ktime_to_ms(ktime_sub(current_time, usb_dev->update_time))) >= usb_hal_idle_refresh_ms) {
 				bupdate = true;
+				mutex_lock(&usb_dev->usb_buf.mutex);
 				usb_hal_full_rects(usb_dev);
+				mutex_unlock(&usb_dev->usb_buf.mutex);
 			} 
 		}
 	}

@@ -18,6 +18,7 @@
 
 #include <linux/types.h>
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/kthread.h>
 #include <linux/semaphore.h>
 #include <linux/wait.h>
@@ -57,6 +58,7 @@
 struct sg_table;
 struct usb_device;
 struct kfifo;
+struct usb_hal_event;
 
 struct msdisp_hal_dev;
 
@@ -112,7 +114,12 @@ struct usb_hal_dev {
 
     volatile int thread_run_flag;
     struct semaphore sema;
+    spinlock_t fifo_lock;
     wait_queue_head_t wait_queue;
+    wait_queue_head_t suspend_wq;
+    int thread_suspended;
+    bool drm_enabled;
+    bool has_valid_frame;
     struct completion thread_done;
     struct task_struct* thread;
     int index;
@@ -145,5 +152,8 @@ struct usb_hal_dev {
     struct usb_hal_buffer image_buf;
     struct usb_hal_change_rect rect[2];
 };
+
+int usb_hal_queue_event(struct usb_hal_dev* usb_dev, const struct usb_hal_event* event);
+int usb_hal_dequeue_event(struct usb_hal_dev* usb_dev, struct usb_hal_event* event);
 
 #endif

@@ -45,7 +45,7 @@ MODULE_IMPORT_NS("usbdisp_drm");
 MODULE_IMPORT_NS(usbdisp_drm);
 #endif
 
-#define MOD_VER							"3.1.8"
+#define MOD_VER							"3.1.9"
 #define MAX_CUSTOM_MODE_CNT				16
 
 struct custom_mode_stru {
@@ -197,39 +197,60 @@ void msdisp_usb_add_custom_mode(struct msdisp_usb_device* usb_dev)
 static int msdisp_usb_suspend(struct usb_interface *interface,
 			   pm_message_t message)
 {
-    struct msdisp_usb_device* usb_dev = usb_get_intfdata(interface);
+	struct msdisp_usb_device* usb_dev = usb_get_intfdata(interface);
 	int ret;
 
-	ret = drm_mode_config_helper_suspend(usb_dev->drm);
+	(void)message;
+	if (!usb_dev) {
+		return 0;
+	}
+
+	ret = msdisp_drm_suspend(usb_dev->drm);
+	if (ret) {
+		dev_err(&usb_dev->udev->dev, "suspend drm failed! ret=%d\n", ret);
+		return ret;
+	}
+
+	if (usb_dev->hal) {
+		usb_hal_suspend(usb_dev->hal);
+	}
+
 	dev_info(&usb_dev->udev->dev, "suspend! ret=%d\n", ret);
-    return ret;
+	return 0;
+}
+
+static int msdisp_usb_do_resume(struct usb_interface *interface, bool is_reset)
+{
+	struct msdisp_usb_device* usb_dev = usb_get_intfdata(interface);
+	int ret = 0;
+
+	if (!usb_dev) {
+		return 0;
+	}
+
+	if (usb_dev->hal) {
+		usb_hal_resume(usb_dev->hal, is_reset);
+	}
+
+	if (usb_dev->drm) {
+		msdisp_drm_mark_connector_refresh(usb_dev->drm, usb_dev->pipeline_index);
+		ret = msdisp_drm_resume(usb_dev->drm);
+		drm_kms_helper_hotplug_event(usb_dev->drm);
+	}
+
+	dev_info(&usb_dev->udev->dev, "%sresume! ret=%d\n",
+		 is_reset ? "reset " : "", ret);
+	return ret;
 }
 
 static int msdisp_usb_resume(struct usb_interface *interface)
 {
-    struct msdisp_usb_device* usb_dev = usb_get_intfdata(interface);
-	int ret;
-
-	ret = drm_mode_config_helper_resume(usb_dev->drm);
-
-	dev_info(&usb_dev->udev->dev, "resume! ret=%d\n", ret);
-	return ret;
+	return msdisp_usb_do_resume(interface, false);
 }
 
 static int msdisp_usb_reset_resume(struct usb_interface *interface)
 {
-    struct msdisp_usb_device* usb_dev = usb_get_intfdata(interface);
-	int ret;
-	
-	if (usb_dev && usb_dev->hal) {
-		usb_hal_resume_gpio(usb_dev->hal);
-	}
-	ret = drm_mode_config_helper_resume(usb_dev->drm);
-	if (usb_dev && usb_dev->drm) {
-		drm_kms_helper_hotplug_event(usb_dev->drm);
-	}
-	dev_info(&usb_dev->udev->dev, "reset resume!ret =%d\n", ret);
-	return ret;
+	return msdisp_usb_do_resume(interface, true);
 }
 
 struct usb_hal* usb_intf_device_to_hal_func(struct device* dev)

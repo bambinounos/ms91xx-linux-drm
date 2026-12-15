@@ -103,6 +103,8 @@ int usb_hal_set_port_type(struct usb_hal* hal, int new_port_type);
 void usb_hal_init_gpio(struct usb_hal* hal);
 void usb_hal_resume_gpio(struct usb_hal* hal);
 void usb_hal_read_custom_timing(struct usb_hal* hal);
+void usb_hal_suspend(struct usb_hal* hal);
+void usb_hal_resume(struct usb_hal* hal, bool is_reset);
 
 
 #endif

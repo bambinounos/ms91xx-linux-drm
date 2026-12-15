@@ -147,6 +147,8 @@ struct msdisp_drm_device {
 	struct timer_list vblank_timer;
 	struct device *parent;
 	struct mutex pipeline_lock;
+	struct mutex suspend_lock;
+	int suspend_depth;
 	int pipeline_cnt;
 	struct msdisp_drm_pipeline pipeline[MSDISP_DRM_MAX_PIPELINE_CNT];
 };

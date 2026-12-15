@@ -30,6 +30,7 @@
 #include <drm/drm_managed.h>
 #endif
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_modeset_helper.h>
 #include <linux/platform_device.h>
 
 
@@ -312,5 +313,76 @@ struct kfifo* msdisp_drm_get_kfifo(struct drm_device* drm, int pipeline_index)
     return &msdisp_drm->pipeline[pipeline_index].fifo;
 }
 EXPORT_SYMBOL(msdisp_drm_get_kfifo);
+
+int msdisp_drm_suspend(struct drm_device* drm)
+{
+    struct msdisp_drm_device* msdisp_drm;
+    int ret = 0;
+
+    if (!drm) {
+        return 0;
+    }
+
+    msdisp_drm = to_msdisp_drm(drm);
+    mutex_lock(&msdisp_drm->suspend_lock);
+    if (msdisp_drm->suspend_depth == 0) {
+        ret = drm_mode_config_helper_suspend(drm);
+        if (ret) {
+            mutex_unlock(&msdisp_drm->suspend_lock);
+            return ret;
+        }
+    }
+    msdisp_drm->suspend_depth++;
+    mutex_unlock(&msdisp_drm->suspend_lock);
+
+    return 0;
+}
+EXPORT_SYMBOL(msdisp_drm_suspend);
+
+int msdisp_drm_resume(struct drm_device* drm)
+{
+    struct msdisp_drm_device* msdisp_drm;
+    int ret = 0;
+
+    if (!drm) {
+        return 0;
+    }
+
+    msdisp_drm = to_msdisp_drm(drm);
+    mutex_lock(&msdisp_drm->suspend_lock);
+    if (msdisp_drm->suspend_depth > 0) {
+        msdisp_drm->suspend_depth--;
+        if (msdisp_drm->suspend_depth == 0) {
+            ret = drm_mode_config_helper_resume(drm);
+        }
+    }
+    mutex_unlock(&msdisp_drm->suspend_lock);
+
+    return ret;
+}
+EXPORT_SYMBOL(msdisp_drm_resume);
+
+void msdisp_drm_mark_connector_refresh(struct drm_device* drm, int pipeline_index)
+{
+    struct msdisp_drm_device* msdisp_drm;
+    struct msdisp_drm_pipeline* pipeline;
+
+    if (!drm || pipeline_index < 0 || pipeline_index >= MSDISP_DRM_MAX_PIPELINE_CNT) {
+        return;
+    }
+
+    msdisp_drm = to_msdisp_drm(drm);
+    if (pipeline_index >= msdisp_drm->pipeline_cnt) {
+        return;
+    }
+
+    pipeline = &msdisp_drm->pipeline[pipeline_index];
+    mutex_lock(&pipeline->hal_lock);
+    if (pipeline->connector) {
+        pipeline->connector->force_edid_refresh = true;
+    }
+    mutex_unlock(&pipeline->hal_lock);
+}
+EXPORT_SYMBOL(msdisp_drm_mark_connector_refresh);
 
 

@@ -71,9 +71,9 @@ sudo ./dkms-install.sh
 Or manually:
 
 ```sh
-sudo rsync -a --delete --exclude .git ./ /usr/src/msdisp-3.1.8/
-sudo dkms add msdisp/3.1.8
-sudo dkms install msdisp/3.1.8
+sudo rsync -a --delete --exclude .git ./ /usr/src/msdisp-3.1.9/
+sudo dkms add msdisp/3.1.9
+sudo dkms install msdisp/3.1.9
 sudo update-initramfs -u -k "$(uname -r)"   # or: sudo dracut -f
 ```
 
@@ -99,7 +99,7 @@ sudo insmod drm/usbdisp_usb.ko
 > the recipe avoids it, and a space-free symlink does not help either: make
 > resolves `CURDIR` to the physical path. `drm/Makefile` now fails early with a
 > message that names the real cause. **DKMS is unaffected** — it builds in
-> `/usr/src/msdisp-3.1.8`.
+> `/usr/src/msdisp-3.1.9`.
 
 ## What this fork fixes (vs. official V3.0.3.13)
 
@@ -140,6 +140,7 @@ compositors silently ignore the device. All fixes are guarded with
 | Multi-adapter & hotplug hardening: atomic DRM pipeline reservation across concurrent USB probes, per-device VID:PID-scoped `port_type=` / `custom_mode=` (`[<vid>:<pid>:]...`) and writable per-interface sysfs attributes so heterogeneous adapters (e.g. `345f:9132` HDMI + `534d:6021` VGA) coexist without overriding each other, `hal_lock` protection on cursor plane updates during hot-unplug, synchronous kthread completion on disconnect, and fresh EDID re-reads on pipeline reuse | all |
 | Linux 7.2 compatibility & DKMS status fix (PR #10): maps `drm_atomic_state` / `drm_atomic_state_alloc` / `clear` / `put` to `drm_atomic_commit*` on ≥ 7.2, replaces namespace-restricted `__kernel_write()` with `kernel_write()`, and fixes `dkms status` version parsing when an entry is in `: added` state | ≥ 7.2 / all |
 | GEM PRIME shmem & object leak fix (PR #11): calls `drm_gem_object_release()` and `kfree(obj)` in `msdisp_drm_gem_free_object()` (`.free` callback) plus `NULL` OOM check in `msdisp_drm_prime_import_sg_table()` — eliminates ~830 MB/day unreclaimable `SUnreclaim` shmem/inode/slab leak under Wayland PRIME dma-buf imports | all |
+| Inactivity suspend/resume blank screen & vblank warning fix (Issue #12): adds custom `atomic_commit_tail` (`modeset_enables` before `commit_planes(DRM_PLANE_COMMIT_ACTIVE_ONLY)` without blocking in `drm_atomic_helper_wait_for_vblanks`), caches scanout frames across async `usb_hal_enable`, forces full-frame upload on re-enable, synchronizes/quiesces the HAL kthread and restores hardware registers across USB suspend/resume, retries transient post-resume HID control transfers, and prevents partial-record `kfifo` misalignment | all |
 
 The protocol/init logic is **untouched** — it is exactly the manufacturer's code.
 
