@@ -87,24 +87,16 @@ static ssize_t usb_hal_dev_show(struct device* dev, struct device_attribute* att
 {
     struct usb_hal* usb_hal = usb_intf_device_to_hal_func(dev);
 	struct usb_hal_dev* usb_dev;
-	char tmp[96];
 
 	if (!usb_hal)
 		return -ENODEV;
 	usb_dev = usb_hal->private;
 
-	*buf = 0;
-
-	sprintf(tmp, "chip id:0x%x\n", usb_hal->chip_id);
-	strcat(buf, tmp);
-	sprintf(tmp, "video port:0x%x\n", usb_hal->port_type);
-	strcat(buf, tmp);
-	sprintf(tmp, "sdram type:0x%x\n", usb_hal->sdram_type);
-	strcat(buf, tmp);
-	sprintf(tmp, "dev state:0x%x\n", usb_dev->state);
-	strcat(buf, tmp);
-	
-	return strlen(buf);
+	return scnprintf(buf, PAGE_SIZE,
+			 "chip id:0x%x\nvideo port:0x%x\nsdram type:0x%x\ndev state:0x%x\nusb speed:%s\n",
+			 usb_hal->chip_id, usb_hal->port_type,
+			 usb_hal->sdram_type, usb_dev->state,
+			 usb_dev->udev ? usb_speed_string(usb_dev->udev->speed) : "unknown");
 }
 
 static ssize_t usb_hal_custom_mode_show(struct device* dev, struct device_attribute* attr, char* buf)

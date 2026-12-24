@@ -48,6 +48,8 @@
 
 #define USB_HAL_BUF_SIZE			            (8 * 1024 * 1024)
 #define USB_HAL_BUF_DEF_LEN			            (4 * 1920 * 1080)
+#define USB_HAL_CHUNK_SIZE			            (64 * 1024)
+#define USB_HAL_MAX_ROW_PAIRS		            2048
 
 #define USB_HAL_CURSOR_WIDTH                    64
 #define USB_HAL_CURSOR_HEIGHT                   64
@@ -71,6 +73,9 @@ struct usb_hal_buffer
 	u32 type;
     struct mutex mutex;
 	struct sg_table* sgt;
+    u8* chunk_buf;
+    dma_addr_t chunk_dma;
+    bool chunk_is_coherent;
 };
 
 struct usb_hal_cursor_buffer
@@ -151,6 +156,9 @@ struct usb_hal_dev {
 
     struct usb_hal_buffer image_buf;
     struct usb_hal_change_rect rect[2];
+    struct usb_hal_change_rect pending_damage;
+    bool has_pending_damage;
+    __le32 *yuv_row_buf;
 };
 
 int usb_hal_queue_event(struct usb_hal_dev* usb_dev, const struct usb_hal_event* event);

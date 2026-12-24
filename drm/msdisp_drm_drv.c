@@ -49,19 +49,15 @@ static ushort msdisp_drm_vblank_timer_ms = 16;
 module_param_named(vblank_timer_ms, msdisp_drm_vblank_timer_ms, ushort, 0644);
 MODULE_PARM_DESC(vblank_timer_ms, "Software vblank/frame-completion timer interval in ms (default: 16)");
 
-static ushort msdisp_drm_initial_pipeline_count = 3;
+static ushort msdisp_drm_initial_pipeline_count = 4;
 module_param_named(initial_pipeline_count,
 		   msdisp_drm_initial_pipeline_count, ushort, 0644);
-MODULE_PARM_DESC(initial_pipeline_count, "Initial DRM device pipeline counts (default: 3)");
+MODULE_PARM_DESC(initial_pipeline_count, "Initial DRM device pipeline counts (default: 4)");
 
 int msdisp_drm_get_pipeline_init_count(void)
 {
 	return msdisp_drm_initial_pipeline_count;
 }
-
-
-void msdisp_drm_sysfs_init(struct msdisp_drm_device * msdisp_drm);
-void msdisp_drm_sysfs_exit(struct msdisp_drm_device * msdisp_drm);
 
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
 #else
@@ -137,7 +133,7 @@ static struct drm_driver driver = {
 	.prime_fd_to_handle = drm_gem_prime_fd_to_handle,
 	.prime_handle_to_fd = drm_gem_prime_handle_to_fd,
 #endif
-	.gem_prime_import = drm_gem_prime_import,
+	.gem_prime_import = msdisp_drm_gem_prime_import,
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
 #else
 	.gem_prime_export = drm_gem_prime_export,

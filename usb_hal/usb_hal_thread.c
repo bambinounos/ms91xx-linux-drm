@@ -26,9 +26,9 @@
 
 #define CHAR_RANGE(a) (a<0?0:(a>255?255:a))
 
-static uint usb_hal_idle_refresh_ms = 2500;
+static uint usb_hal_idle_refresh_ms = 0;
 module_param_named(idle_refresh_ms, usb_hal_idle_refresh_ms, uint, 0644);
-MODULE_PARM_DESC(idle_refresh_ms, "Forced full-frame resend interval in ms when idle (default: 2500)");
+MODULE_PARM_DESC(idle_refresh_ms, "Forced full-frame resend interval in ms when idle (0 = disabled, default: 0)");
 
 struct usb_hal_api_context {
 	struct completion	done;
@@ -69,6 +69,74 @@ out:
 	return retval;
 }
 
+static int usb_hal_send_bulk_chunks(struct usb_hal_dev *usb_dev,
+				    struct urb *data_urb, int ep)
+{
+	/* The chip stalls (-110/ETIMEDOUT) when handed a whole ~1.2MB+ frame as a
+	 * single bulk URB. Always split transfers into 64KB chunks back-to-back,
+	 * both for contiguous coherent buffers (direct offset walk) and for the
+	 * VMALLOC fallback (via the 64KB chunk_buf bounce buffer, which also works
+	 * on ARM64 kernels with CmaTotal==0 / MAX_PAGE_ORDER==10 and USB hosts
+	 * lacking scatter-gather support). */
+	struct usb_device *udev = usb_dev->udev;
+	unsigned int remaining = usb_dev->usb_buf.len;
+	unsigned int offset = 0;
+	int ret, snd_len;
+
+	while (remaining > 0) {
+		unsigned int len = remaining > USB_HAL_CHUNK_SIZE ?
+				   USB_HAL_CHUNK_SIZE : remaining;
+
+		if ((USB_HAL_BUF_TYPE_USB == usb_dev->usb_buf.type) ||
+		    (USB_HAL_BUF_TYPE_DMA == usb_dev->usb_buf.type)) {
+			usb_fill_bulk_urb(data_urb, udev,
+					  usb_sndbulkpipe(udev, ep),
+					  usb_dev->usb_buf.buf + offset, len,
+					  usb_hal_api_blocking_completion, NULL);
+			data_urb->transfer_dma = usb_dev->usb_buf.dma_addr + offset;
+			data_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+		} else if (usb_dev->usb_buf.chunk_buf) {
+			memcpy(usb_dev->usb_buf.chunk_buf,
+			       usb_dev->usb_buf.buf + offset, len);
+			usb_fill_bulk_urb(data_urb, udev,
+					  usb_sndbulkpipe(udev, ep),
+					  usb_dev->usb_buf.chunk_buf, len,
+					  usb_hal_api_blocking_completion, NULL);
+			if (usb_dev->usb_buf.chunk_is_coherent) {
+				data_urb->transfer_dma = usb_dev->usb_buf.chunk_dma;
+				data_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
+			} else {
+				data_urb->transfer_flags &= ~URB_NO_TRANSFER_DMA_MAP;
+			}
+			data_urb->num_sgs = 0;
+			data_urb->sg = NULL;
+		} else {
+			return -ENOMEM;
+		}
+
+		ret = usb_hal_start_wait_urb(data_urb, 2000, &snd_len);
+		if (ret) {
+			dev_err(&udev->dev,
+				"wait urb failed!\n ret = %d (offset=%u len=%u)\n",
+				ret, offset, len);
+			return ret;
+		}
+		if (snd_len != (int)len) {
+			/* Advancing by the requested length after a short transfer
+			 * shifts every subsequent chunk of this frame. */
+			usb_dev->stat.short_send++;
+			dev_err_ratelimited(&udev->dev,
+				"short bulk transfer! offset=%u requested=%u actual=%d\n",
+				offset, len, snd_len);
+			return -EIO;
+		}
+		offset += len;
+		remaining -= len;
+	}
+
+	return 0;
+}
+
 static int usb_hal_dev_draw_cursor(struct usb_hal_dev* usb_dev)
 {
 	u8 *pimage;
@@ -99,6 +167,18 @@ static int usb_hal_dev_draw_cursor(struct usb_hal_dev* usb_dev)
 				memcpy(pimage, pold, (end_col - start_col) * 4);
 				pimage += img_stride;
 				pold += (end_col - start_col) * 4;
+			}
+			if (!usb_dev->has_pending_damage) {
+				usb_dev->pending_damage.left = start_col;
+				usb_dev->pending_damage.top = start_row;
+				usb_dev->pending_damage.right = end_col;
+				usb_dev->pending_damage.bottom = end_row;
+				usb_dev->has_pending_damage = true;
+			} else {
+				usb_dev->pending_damage.left = min(usb_dev->pending_damage.left, start_col);
+				usb_dev->pending_damage.top = min(usb_dev->pending_damage.top, start_row);
+				usb_dev->pending_damage.right = max(usb_dev->pending_damage.right, end_col);
+				usb_dev->pending_damage.bottom = max(usb_dev->pending_damage.bottom, end_row);
 			}
 		}
 		cursor_buf->valid = false;
@@ -159,6 +239,18 @@ static int usb_hal_dev_draw_cursor(struct usb_hal_dev* usb_dev)
 			usb_dev->old_cursor_buf.x2 = end_col;
 			usb_dev->old_cursor_buf.y2 = end_row;
 			usb_dev->old_cursor_buf.valid = true;
+			if (!usb_dev->has_pending_damage) {
+				usb_dev->pending_damage.left = start_col;
+				usb_dev->pending_damage.top = start_row;
+				usb_dev->pending_damage.right = end_col;
+				usb_dev->pending_damage.bottom = end_row;
+				usb_dev->has_pending_damage = true;
+			} else {
+				usb_dev->pending_damage.left = min(usb_dev->pending_damage.left, start_col);
+				usb_dev->pending_damage.top = min(usb_dev->pending_damage.top, start_row);
+				usb_dev->pending_damage.right = max(usb_dev->pending_damage.right, end_col);
+				usb_dev->pending_damage.bottom = max(usb_dev->pending_damage.bottom, end_row);
+			}
 		}
 	} else {
 		usb_dev->old_cursor_buf.valid = false;
@@ -169,36 +261,42 @@ static int usb_hal_dev_draw_cursor(struct usb_hal_dev* usb_dev)
 
 static void usb_hal_image_to_yuv(struct usb_hal_dev* usb_dev)
 {
-    int row, i;
-	int b1, g1, r1, b2, g2, r2;
-	int y0, y1, u0, v0;
+	int row, i;
+	u8 *pdst_bytes = usb_dev->usb_buf.buf + 8;
+	const u8 *pline = usb_dev->desktop_buf.buf +
+			  (usb_dev->rect[usb_dev->frame_index].top * usb_dev->mode.width * 4) +
+			  (usb_dev->rect[usb_dev->frame_index].left * 4);
+	int block_width = usb_dev->rect[usb_dev->frame_index].right -
+			  usb_dev->rect[usb_dev->frame_index].left;
+	int block_height = usb_dev->rect[usb_dev->frame_index].bottom -
+			   usb_dev->rect[usb_dev->frame_index].top;
+	int pairs = block_width >> 1;
+	size_t row_out_bytes = (size_t)pairs * sizeof(__le32);
+	bool use_staging = (usb_dev->yuv_row_buf && pairs > 0 &&
+			    pairs <= USB_HAL_MAX_ROW_PAIRS);
 
-	u8* psrc;
-	u8* pdst = usb_dev->usb_buf.buf + 8;
-	u8* pline = usb_dev->desktop_buf.buf + (usb_dev->rect[usb_dev->frame_index].top * usb_dev->mode.width * 4) 
-					+ (usb_dev->rect[usb_dev->frame_index].left * 4);
-
-	int block_width = usb_dev->rect[usb_dev->frame_index].right - usb_dev->rect[usb_dev->frame_index].left;
-	int block_height = usb_dev->rect[usb_dev->frame_index].bottom - usb_dev->rect[usb_dev->frame_index].top;
-
+	/* Stage each row in L1-cached RAM (yuv_row_buf) with __restrict pointers
+	 * before burst-copying full cache lines (64B stp pairs on ARM64) into the
+	 * non-cacheable coherent DMA usb_buf. */
 	for (row = 0; row < block_height; row++) {
-		psrc = pline;
-		for (i = 0; i < block_width; i += 2) {
-			b1 = *psrc++;
-			g1 = *psrc++;
-			r1 = *psrc++;
-			psrc += 1;
+		const u8 * __restrict psrc = pline;
+		__le32 * __restrict pdst = use_staging ?
+					   usb_dev->yuv_row_buf :
+					   (__le32 *)pdst_bytes;
 
-			b2 = *psrc++;
-			g2 = *psrc++;
-			r2 = *psrc++;
-			psrc += 1;
+		for (i = 0; i < pairs; i++) {
+			int b1 = psrc[0];
+			int g1 = psrc[1];
+			int r1 = psrc[2];
+			int b2 = psrc[4];
+			int g2 = psrc[5];
+			int r2 = psrc[6];
 
-			y0 = ((263 * r1 + 516 * g1 + 97 * b1) >> 10) + 16;
-			u0 = ((-152 * r1 - 298 * g1 + 450 * b1) >> 10) + 128;
-			v0 = ((450 * r1 - 377 * g1 - 73 * b1) >> 10) + 128;
+			int y0 = ((263 * r1 + 516 * g1 + 97 * b1) >> 10) + 16;
+			int u0 = ((-152 * r1 - 298 * g1 + 450 * b1) >> 10) + 128;
+			int v0 = ((450 * r1 - 377 * g1 - 73 * b1) >> 10) + 128;
 
-			y1 = ((263 * r2 + 516 * g2 + 97 * b2) >> 10) + 16;
+			int y1 = ((263 * r2 + 516 * g2 + 97 * b2) >> 10) + 16;
 			u0 += ((-152 * r2 - 298 * g2 + 450 * b2) >> 10) + 128;
 			v0 += ((450 * r2 - 377 * g2 - 73 * b2) >> 10) + 128;
 
@@ -210,15 +308,20 @@ static void usb_hal_image_to_yuv(struct usb_hal_dev* usb_dev)
 			y0 = CHAR_RANGE(y0);
 			y1 = CHAR_RANGE(y1);
 
-			*pdst++ = (u8)u0;
-			*pdst++ = (u8)y0;
-			*pdst++ = (u8)v0;    
-			*pdst++ = (u8)y1;
+			pdst[i] = cpu_to_le32(((u32)(u8)u0) |
+					      ((u32)(u8)y0 << 8) |
+					      ((u32)(u8)v0 << 16) |
+					      ((u32)(u8)y1 << 24));
+			psrc += 8;
 		}
+
+		if (use_staging)
+			memcpy(pdst_bytes, usb_dev->yuv_row_buf, row_out_bytes);
+		pdst_bytes += row_out_bytes;
 		pline += usb_dev->mode.width * 4;
 	}
 
-    usb_dev->usb_buf.len = (block_width * block_height * 2) + 16;
+	usb_dev->usb_buf.len = (block_width * block_height * 2) + 16;
 }
 
 static void usb_hal_package_block(struct usb_hal_dev* usb_dev)
@@ -255,15 +358,23 @@ static void usb_hal_package_block(struct usb_hal_dev* usb_dev)
 
 static bool usb_hal_compare_line(u8* buffer_a, u8* buffer_b, int step, int len)
 {
-	u32 *p_a = (u32*)buffer_a;
-	u32 *p_b = (u32*)buffer_b;
+	if (len <= 0)
+		return false;
 
-	while (len--) {
-		if (*p_a != *p_b) {
-			return true;
+	if (step == 1)
+		return memcmp(buffer_a, buffer_b, (size_t)len * 4) != 0;
+
+	{
+		u32 *p_a = (u32*)buffer_a;
+		u32 *p_b = (u32*)buffer_b;
+
+		while (len--) {
+			if (*p_a != *p_b) {
+				return true;
+			}
+			p_a += step;
+			p_b += step;
 		}
-		p_a += step;
-		p_b += step;
 	}
 
 	return false;
@@ -295,20 +406,40 @@ static void usb_hal_update_change_rects(struct usb_hal_dev* usb_dev)
 	int row, col;
 	int bytesperline;
 	int top, left, bottom, right;
+	int scan_left, scan_top, scan_right, scan_bottom, scan_width;
 	int width = usb_dev->mode.width;
 	int height = usb_dev->mode.height;
-	int line_stride = usb_dev->mode.width * 4; 
-	u8 *p_old = usb_dev->image_buf.buf;
-	u8 *p_new = usb_dev->desktop_buf.buf;
+	int line_stride = width * 4;
+	u8 *p_old;
+	u8 *p_new;
 
-	left = usb_dev->mode.width;
-	top = usb_dev->mode.height;
-	right = 0;
-	bottom = 0;
+	if (width <= 0 || height <= 0)
+		return;
 
-	//check the top
-	for (row = 0; row < height; row++) {
-		if (usb_hal_compare_line(p_old, p_new, 1, width)) {
+	if (usb_dev->has_pending_damage) {
+		scan_left = max(0, min(usb_dev->pending_damage.left, width));
+		scan_top = max(0, min(usb_dev->pending_damage.top, height));
+		scan_right = max(0, min(usb_dev->pending_damage.right, width));
+		scan_bottom = max(0, min(usb_dev->pending_damage.bottom, height));
+		usb_dev->has_pending_damage = false;
+		if (scan_left >= scan_right || scan_top >= scan_bottom)
+			return;
+	} else {
+		scan_left = 0;
+		scan_top = 0;
+		scan_right = width;
+		scan_bottom = height;
+	}
+
+	scan_width = scan_right - scan_left;
+	top = scan_bottom;
+	bottom = scan_top;
+
+	/* 1. Find top differing row within [scan_top..scan_bottom) via SIMD memcmp. */
+	p_old = usb_dev->image_buf.buf + (size_t)scan_top * line_stride + (size_t)scan_left * 4;
+	p_new = usb_dev->desktop_buf.buf + (size_t)scan_top * line_stride + (size_t)scan_left * 4;
+	for (row = scan_top; row < scan_bottom; row++) {
+		if (usb_hal_compare_line(p_old, p_new, 1, scan_width)) {
 			top = row;
 			bottom = row + 1;
 			break;
@@ -317,15 +448,14 @@ static void usb_hal_update_change_rects(struct usb_hal_dev* usb_dev)
 		p_new += line_stride;
 	}
 
-	if (top == height) {
+	if (top == scan_bottom)
 		return;
-	}
 
-	//check the bottom
-	p_old = usb_dev->image_buf.buf + width * (height - 1) * 4; 
-	p_new = usb_dev->desktop_buf.buf + width * (height - 1) * 4;
-	for (row = height - 1; row >= bottom; row--) {
-		if (usb_hal_compare_line(p_old, p_new, 1, width)) {
+	/* 2. Find bottom differing row within (top..scan_bottom-1] via SIMD memcmp. */
+	p_old = usb_dev->image_buf.buf + (size_t)(scan_bottom - 1) * line_stride + (size_t)scan_left * 4;
+	p_new = usb_dev->desktop_buf.buf + (size_t)(scan_bottom - 1) * line_stride + (size_t)scan_left * 4;
+	for (row = scan_bottom - 1; row >= bottom; row--) {
+		if (usb_hal_compare_line(p_old, p_new, 1, scan_width)) {
 			bottom = row + 1;
 			break;
 		}
@@ -333,40 +463,46 @@ static void usb_hal_update_change_rects(struct usb_hal_dev* usb_dev)
 		p_new -= line_stride;
 	}
 
-	//check the left
-	p_old = usb_dev->image_buf.buf + top * line_stride;
-	p_new = usb_dev->desktop_buf.buf + top * line_stride;
-	for (col = 0; col < width; col++) {
-		if (usb_hal_compare_line(p_old, p_new, width, bottom - top)) {
-			left = col;
-			right = col + 1;
-			break;
+	/* 3. Find exact left & right bounds in a single L1-cache-friendly horizontal
+	 * pass with inward short-circuiting (eliminating stride=width column scans). */
+	left = scan_right;
+	right = scan_left;
+	for (row = top; row < bottom; row++) {
+		const u32 *old32 = (const u32 *)(usb_dev->image_buf.buf + (size_t)row * line_stride);
+		const u32 *new32 = (const u32 *)(usb_dev->desktop_buf.buf + (size_t)row * line_stride);
+
+		for (col = scan_left; col < left; col++) {
+			if (old32[col] != new32[col]) {
+				left = col;
+				if (col + 1 > right)
+					right = col + 1;
+				break;
+			}
 		}
-		p_old += 4;
-		p_new += 4;
+
+		for (col = scan_right - 1; col >= right; col--) {
+			if (old32[col] != new32[col]) {
+				right = col + 1;
+				break;
+			}
+		}
+
+		if (left == scan_left && right == scan_right)
+			break;
 	}
 
-	//check the right 
-	p_old = usb_dev->image_buf.buf + (width - 1) * 4 + top * line_stride;
-	p_new = usb_dev->desktop_buf.buf + (width - 1) * 4 + top * line_stride;
-	for (col = width - 1; col >= right; col--) {
-		if (usb_hal_compare_line(p_old, p_new, width, bottom - top)) {
-			right = col + 1;
-			break;
-		}
-		p_old -= 4;
-		p_new -= 4;
-	}
+	if (left >= right)
+		return;
 
-	//update buffer
+	/* 4. Sync changed sub-rectangle into image_buf and merge into ping-pong rects. */
 	if (left == 0 && right == width) {
-		p_old = usb_dev->image_buf.buf + top * line_stride;
-		p_new = usb_dev->desktop_buf.buf + top * line_stride;
-		memcpy(p_old, p_new, (bottom - top) * line_stride);
+		p_old = usb_dev->image_buf.buf + (size_t)top * line_stride;
+		p_new = usb_dev->desktop_buf.buf + (size_t)top * line_stride;
+		memcpy(p_old, p_new, (size_t)(bottom - top) * line_stride);
 	} else {
 		bytesperline = (right - left) * 4;
-		p_old = usb_dev->image_buf.buf + top * line_stride + left * 4;
-		p_new = usb_dev->desktop_buf.buf + top * line_stride + left * 4;
+		p_old = usb_dev->image_buf.buf + (size_t)top * line_stride + (size_t)left * 4;
+		p_new = usb_dev->desktop_buf.buf + (size_t)top * line_stride + (size_t)left * 4;
 		for (row = top; row < bottom; row++) {
 			memcpy(p_old, p_new, bytesperline);
 			p_old += line_stride;
@@ -386,6 +522,11 @@ static void usb_hal_full_rects(struct usb_hal_dev* usb_dev)
 		usb_dev->rect[i].right = usb_dev->mode.width;
 		usb_dev->rect[i].bottom =  usb_dev->mode.height;
 	}
+	usb_dev->pending_damage.left = 0;
+	usb_dev->pending_damage.top = 0;
+	usb_dev->pending_damage.right = usb_dev->mode.width;
+	usb_dev->pending_damage.bottom = usb_dev->mode.height;
+	usb_dev->has_pending_damage = true;
 }
 
 static void usb_hal_clear_rect(struct usb_hal_dev* usb_dev, int index)
@@ -425,58 +566,7 @@ static int usb_hal_dev_send_frame(struct usb_hal_dev* usb_dev, struct urb* data_
 	mutex_unlock(&usb_dev->usb_buf.mutex);
 
 	start_time = ktime_get();
-	if ((USB_HAL_BUF_TYPE_USB == usb_dev->usb_buf.type) || (USB_HAL_BUF_TYPE_DMA == usb_dev->usb_buf.type)) {
-		/* The chip stalls (-110/ETIMEDOUT) when handed a whole ~1.2MB frame as a
-		 * single bulk URB. A USB capture of the vendor Windows driver shows it
-		 * splitting each frame into 64KB chunks submitted back-to-back, which is
-		 * almost certainly the chip's real internal transfer limit. usb_buf is a
-		 * single physically-contiguous allocation for these buffer types, so this
-		 * is a plain offset walk with no scatter-gather needed. */
-		const unsigned int chunk_size = 64 * 1024;
-		unsigned int remaining = usb_dev->usb_buf.len;
-		unsigned int offset = 0;
-
-		while (remaining > 0) {
-			unsigned int len = remaining > chunk_size ? chunk_size : remaining;
-
-			usb_fill_bulk_urb(data_urb, udev, usb_sndbulkpipe(udev, ep), usb_dev->usb_buf.buf + offset, len,
-					usb_hal_api_blocking_completion, NULL);
-			data_urb->transfer_dma = usb_dev->usb_buf.dma_addr + offset;
-			data_urb->transfer_flags |= URB_NO_TRANSFER_DMA_MAP;
-
-			ret = usb_hal_start_wait_urb(data_urb, 2000, &snd_len);
-			if (ret) {
-				dev_err(&udev->dev, "wait urb failed!\n ret = %d (offset=%u len=%u)\n", ret, offset, len);
-				real_ret = ret;
-				break;
-			}
-			if (snd_len != len) {
-				/* Advancing by the requested length after a short transfer
-				 * shifts every subsequent chunk of this frame. */
-				usb_dev->stat.short_send++;
-				dev_err_ratelimited(&udev->dev,
-					"short bulk transfer! offset=%u requested=%u actual=%d\n",
-					offset, len, snd_len);
-				real_ret = -EIO;
-				break;
-			}
-			offset += len;
-			remaining -= len;
-		}
-	} else {
-		usb_fill_bulk_urb(data_urb, udev, usb_sndbulkpipe(udev, ep), usb_dev->usb_buf.buf, usb_dev->usb_buf.len,
-				usb_hal_api_blocking_completion, NULL);
-		if (USB_HAL_BUF_TYPE_VMALLOC == usb_dev->usb_buf.type) {
-			data_urb->num_sgs = usb_dev->usb_buf.sgt->orig_nents;
-			data_urb->sg = usb_dev->usb_buf.sgt->sgl;
-		}
-
-		ret = usb_hal_start_wait_urb(data_urb, 2000, &snd_len);
-		if (ret) {
-			dev_err(&udev->dev, "wait urb failed!\n ret = %d\n", ret);
-			real_ret = ret;
-		}
-	}
+	real_ret = usb_hal_send_bulk_chunks(usb_dev, data_urb, ep);
 
 	if (!real_ret) {
 		usb_dev->stat.send_success++;
@@ -611,7 +701,7 @@ void usb_hal_dev_state_enable(struct usb_hal_dev* usb_dev, struct urb* data_urb,
 }
 #endif
 
-void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, unsigned char* zero_msg, int ep, struct kfifo* fifo)
+static void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, unsigned char* zero_msg, int ep, struct kfifo* fifo)
 {
 	struct usb_hal_event event;
 	bool bupdate = false;
@@ -639,25 +729,33 @@ void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, un
 		return;
 	}
 
-	/* Calculate remaining time until the next periodic idle refresh.
-	 * When idle, sleep in TASK_INTERRUPTIBLE (State S) instead of
-	 * busy-polling with 1ms uninterruptible sleeps (State D). */
-	current_time = ktime_get();
-	elapsed_ms = ktime_to_ms(ktime_sub(current_time, usb_dev->update_time));
-	remaining_ms = (long)usb_hal_idle_refresh_ms - (long)elapsed_ms;
-	if (remaining_ms <= 0)
-		remaining_ms = 10;
-	else if (remaining_ms > usb_hal_idle_refresh_ms)
-		remaining_ms = usb_hal_idle_refresh_ms;
+	/* Sleep in TASK_INTERRUPTIBLE (State S) until an actual frame, cursor move,
+	 * suspend, or stop event arrives. When idle_refresh_ms == 0 (default), do
+	 * not wake up every 2.5s to re-upload 4.15 MB of unchanged pixels. */
+	if (usb_hal_idle_refresh_ms == 0) {
+		wait_event_interruptible(usb_dev->wait_queue,
+			!kfifo_is_empty(fifo) ||
+			(1 == atomic_read(&usb_dev->mouse_moving)) ||
+			!usb_dev->thread_run_flag ||
+			READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND);
+	} else {
+		current_time = ktime_get();
+		elapsed_ms = ktime_to_ms(ktime_sub(current_time, usb_dev->update_time));
+		remaining_ms = (long)usb_hal_idle_refresh_ms - (long)elapsed_ms;
+		if (remaining_ms <= 0)
+			remaining_ms = 10;
+		else if (remaining_ms > usb_hal_idle_refresh_ms)
+			remaining_ms = usb_hal_idle_refresh_ms;
 
-	timeout = msecs_to_jiffies(remaining_ms);
+		timeout = msecs_to_jiffies(remaining_ms);
 
-	wait_event_interruptible_timeout(usb_dev->wait_queue,
-		!kfifo_is_empty(fifo) ||
-		(1 == atomic_read(&usb_dev->mouse_moving)) ||
-		!usb_dev->thread_run_flag ||
-		READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND,
-		timeout);
+		wait_event_interruptible_timeout(usb_dev->wait_queue,
+			!kfifo_is_empty(fifo) ||
+			(1 == atomic_read(&usb_dev->mouse_moving)) ||
+			!usb_dev->thread_run_flag ||
+			READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND,
+			timeout);
+	}
 
 	if (READ_ONCE(usb_dev->bus_status) == MS9132_USB_BUS_STATUS_SUSPEND) {
 		return;
@@ -703,13 +801,19 @@ void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_urb, un
 				bupdate = true;
 		} 
 
-		if (!bupdate) {
+		if (!bupdate && usb_hal_idle_refresh_ms > 0) {
 			if ((ktime_to_ms(ktime_sub(current_time, usb_dev->update_time))) >= usb_hal_idle_refresh_ms) {
+				int idx;
+
 				bupdate = true;
 				mutex_lock(&usb_dev->usb_buf.mutex);
-				usb_hal_full_rects(usb_dev);
+				idx = usb_dev->frame_index;
+				usb_dev->rect[idx].left = 0;
+				usb_dev->rect[idx].top = 0;
+				usb_dev->rect[idx].right = usb_dev->mode.width;
+				usb_dev->rect[idx].bottom = usb_dev->mode.height;
 				mutex_unlock(&usb_dev->usb_buf.mutex);
-			} 
+			}
 		}
 	}
 

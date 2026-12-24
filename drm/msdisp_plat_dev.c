@@ -15,6 +15,7 @@
 
 #include <linux/version.h>
 #include <linux/dma-mapping.h>
+#include <linux/limits.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #if KERNEL_VERSION(5, 9, 0) <= LINUX_VERSION_CODE || defined(EL8)
@@ -31,10 +32,17 @@ struct platform_device *msdisp_platform_dev_create(struct platform_device_info *
 	struct platform_device *platform_dev = NULL;
 
 	platform_dev = platform_device_register_full(info);
-	if (dma_set_mask(&platform_dev->dev, DMA_BIT_MASK(64))) {
+	if (IS_ERR(platform_dev))
+		return platform_dev;
+
+	if (dma_set_mask_and_coherent(&platform_dev->dev, DMA_BIT_MASK(64))) {
 		dev_warn(&platform_dev->dev, "Unable to change dma mask to 64 bit. ");
 		dev_warn(&platform_dev->dev, "Sticking with 32 bit\n");
+		dma_set_mask_and_coherent(&platform_dev->dev, DMA_BIT_MASK(32));
 	}
+
+	if (platform_dev->dev.dma_parms)
+		dma_set_max_seg_size(&platform_dev->dev, UINT_MAX);
 
 	dev_info(&platform_dev->dev, "Msdisp platform_device create\n");
 

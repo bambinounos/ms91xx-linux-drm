@@ -24,5 +24,6 @@ extern struct msdisp_hal_dev ms9133_dev;
 extern struct msdisp_hal_dev ms9135_dev;
 extern struct msdisp_hal_dev ms6021_dev;
 
+int msdisp_usb_dev_port_has_i2c(int port_type);
 
 #endif

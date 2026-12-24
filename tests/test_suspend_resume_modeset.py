@@ -189,6 +189,8 @@ struct usb_hal_dev {
     struct usb_hal_dev_frame_stat stat;
     int state;
     struct usb_hal_change_rect rect[2];
+    struct usb_hal_change_rect pending_damage;
+    bool has_pending_damage;
 };
 
 struct fourcc_format_desc { u32 fourcc; u8 color_fmt; u8 bpp; u8 vpack_in; };

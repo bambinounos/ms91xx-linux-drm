@@ -70,7 +70,7 @@
 #define MSDISP_DRM_STATUS_DISABLE				0
 #define MSDISP_DRM_STATUS_ENABLE				1
 
-#define MSDISP_DRM_MAX_PIPELINE_CNT				3
+#define MSDISP_DRM_MAX_PIPELINE_CNT				4
 
 struct edid;
 struct msdisp_usb_hal;
@@ -84,9 +84,8 @@ struct msdisp_drm_gem_object {
 	unsigned int pages_pin_count;
 	struct mutex pages_lock;
 	void *vmapping;
-#if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
 	bool vmap_is_iomem;
-#endif
+	bool used_dma_buf_vmap;
 	struct sg_table *sg;
 #if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE || defined(EL8)
 	struct dma_resv *resv;
@@ -181,9 +180,15 @@ uint32_t msdisp_drm_gem_object_handle_lookup(struct drm_file *filp,
 				      struct drm_gem_object *obj);
 
 struct sg_table *msdisp_drm_prime_get_sg_table(struct drm_gem_object *obj);
+struct drm_gem_object *msdisp_drm_gem_prime_import(struct drm_device *dev,
+			   struct dma_buf *dma_buf);
 struct drm_gem_object *msdisp_drm_prime_import_sg_table(struct drm_device *dev,
 			   struct dma_buf_attachment *attach,
 			   struct sg_table *sg);
+void msdisp_drm_gem_sync_cpu_read(struct msdisp_drm_gem_object *obj);
+
+void msdisp_drm_sysfs_init(struct msdisp_drm_device *msdisp_drm);
+void msdisp_drm_sysfs_exit(struct msdisp_drm_device *msdisp_drm);
 
 int msdisp_drm_gem_vmap(struct msdisp_drm_gem_object *obj);
 void msdisp_drm_gem_vunmap(struct msdisp_drm_gem_object *obj);

@@ -17,6 +17,8 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_modes.h>
 
+#include "msdisp_drm_mode.h"
+
 
 static const struct drm_display_mode msdisp_edid_cea_modes_1[] = {
 	/* 1 - 640x480@60Hz 4:3 */

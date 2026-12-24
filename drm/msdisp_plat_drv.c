@@ -21,6 +21,7 @@
 
 #include "msdisp_plat_drv.h"
 #include "msdisp_plat_dev.h"
+#include "msdisp_drm_interface.h"
 
 
 #define MOD_VER							"3.1.9"
@@ -129,7 +130,7 @@ static struct platform_device *msdisp_platform_drv_create_new_device(struct msdi
 		.num_res = 0,
 		.data = NULL,
 		.size_data = 0,
-		.dma_mask = DMA_BIT_MASK(32),
+		.dma_mask = DMA_BIT_MASK(64),
 	};
 
 	if (pdevinfo.id < 0 || ctx->dev_count >= MSDISP_DEVICE_COUNT_MAX) {
@@ -138,6 +139,9 @@ static struct platform_device *msdisp_platform_drv_create_new_device(struct msdi
 	}
 
 	pdev = msdisp_platform_dev_create(&pdevinfo);
+	if (IS_ERR_OR_NULL(pdev))
+		return pdev ? pdev : ERR_PTR(-ENOMEM);
+
 	ctx->devices[pdevinfo.id] = pdev;
 	ctx->dev_count++;
 

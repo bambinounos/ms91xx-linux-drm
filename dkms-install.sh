@@ -61,40 +61,32 @@ elif command -v mkinitcpio >/dev/null 2>&1; then
     mkinitcpio -P || echo "Warning: mkinitcpio returned non-zero, continuing..."
 fi
 
-# 6. Reload kernel modules if not pinned by DRM/fbcon/compositor
-echo "Attempting live module reload..."
-for dev in /sys/bus/platform/drivers/msdisp_plat/msdisp_plat.*; do
-    if [ -e "$dev" ]; then
-        dev_name=$(basename "$dev")
-        echo "Unbinding $dev_name..."
-        echo "$dev_name" > /sys/bus/platform/drivers/msdisp_plat/unbind 2>/dev/null || true
+# 6. Load kernel modules if not yet loaded; if already active in RAM, do NOT
+# unbind msdisp_plat or force modprobe -r (which kills active Wayland monitors
+# and can trigger the vendor teardown use-after-free while pinned by DRM/fbdev).
+if [ ! -d /sys/module/usbdisp_drm ]; then
+    echo "Loading msdisp kernel modules..."
+    modprobe usbdisp_drm 2>/dev/null || true
+    modprobe usbdisp_usb 2>/dev/null || true
+    LOADED_VER=$(cat /sys/module/usbdisp_drm/version 2>/dev/null || echo "not loaded")
+    if [ "$LOADED_VER" = "$VERSION" ]; then
+        echo "=== msdisp $VERSION successfully loaded into running kernel! ==="
+    else
+        echo "=== msdisp $VERSION installed for kernel $KVER (module will auto-load when the USB display is plugged in, or after reboot). ==="
     fi
-done
-sleep 1
-
-modprobe -r usbdisp_usb 2>/dev/null || true
-modprobe -r usbdisp_drm 2>/dev/null || true
-modprobe usbdisp_drm 2>/dev/null || true
-modprobe usbdisp_usb 2>/dev/null || true
-
-LOADED_VER=$(cat /sys/module/usbdisp_drm/version 2>/dev/null || echo "not loaded")
-if [ "$LOADED_VER" = "$VERSION" ]; then
-    echo "=== msdisp $VERSION successfully loaded into running kernel! ==="
-elif [ "$LOADED_VER" = "not loaded" ]; then
-    echo "=== msdisp $VERSION installed for kernel $KVER (module will auto-load when the USB display is plugged in, or after reboot). ==="
 else
+    LOADED_VER=$(cat /sys/module/usbdisp_drm/version 2>/dev/null || echo "loaded")
     echo ""
     echo "================================================================================"
-    echo "ACTION REQUIRED: FULL REBOOT NEEDED (sudo reboot)"
-    echo "  Running in RAM right now : usbdisp_drm v$LOADED_VER (pinned by DRM/fbdev/session)"
-    echo "  Installed on disk/initrd : usbdisp_drm v$DISK_VER"
-    echo "  Logging out is NOT enough because kernel fbdev keeps the old module pinned."
-    echo "  Please run 'sudo reboot' now, then verify with:"
-    echo "    cat /sys/module/usbdisp_drm/version   # must output $VERSION"
+    echo "INSTALLED TO DISK & INITRAMFS — REBOOT WHEN CONVENIENT TO ACTIVATE NEW BUILD"
+    echo "  Active in RAM right now  : usbdisp_drm v$LOADED_VER (kept running undisturbed)"
+    echo "  Installed on disk/initrd : usbdisp_drm v$DISK_VER ($DISK_PATH)"
+    echo "  Live unload is skipped to keep active displays alive and avoid vendor DRM"
+    echo "  teardown UAF while pinned by Wayland/fbdev. Run 'sudo reboot' when ready."
     echo "--------------------------------------------------------------------------------"
-    echo "ACCIÓN REQUERIDA: REINICIO COMPLETO NECESARIO (sudo reboot)"
-    echo "  Versión activa en RAM    : usbdisp_drm v$LOADED_VER (retenida por DRM/fbdev)"
-    echo "  Instalada en disco/initrd: usbdisp_drm v$DISK_VER"
-    echo "  Cerrar sesión NO basta; ejecute 'sudo reboot' para cargar v$VERSION."
+    echo "INSTALADO EN DISCO E INITRAMFS — REINICIE CUANDO DESEE ACTIVAR LA NUEVA COMPILACIÓN"
+    echo "  Activo en RAM ahora      : usbdisp_drm v$LOADED_VER (pantallas activas sin corte)"
+    echo "  Instalado en disco/initrd: usbdisp_drm v$DISK_VER"
+    echo "  Ejecute 'sudo reboot' cuando le sea cómodo para cargar el nuevo módulo."
     echo "================================================================================"
 fi

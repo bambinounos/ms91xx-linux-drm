@@ -225,7 +225,7 @@ static struct video_mode  g_support_mode[] = {
     {VIC_VESA_640X480_60, 60, 640, 480}
 };
 
-s32 ms9132_xdata_write_byte(struct usb_device* udev, u16 addr, u8 data);
+static s32 ms9132_xdata_write_byte(struct usb_device* udev, u16 addr, u8 data);
 
 int msdisp_usb_dev_port_has_i2c(int port_type)
 {
@@ -537,22 +537,22 @@ static void edid_update_detailed_timing(u8* data, misctiming_t* timing_append, u
   } 
 }
 
-s32 ms91xx_read_flash(struct usb_device* udev, u16 addr, u8* buf, u8 len)
+static s32 ms91xx_read_flash(struct usb_device* udev, u16 addr, u8* buf, u8 len)
 {
     return ms9132_read_flash(udev, addr, buf, len);
 }
 
-s32 ms91xx_read_sfr(struct usb_device* udev, u16 addr, u8* data)
+static s32 ms91xx_read_sfr(struct usb_device* udev, u16 addr, u8* data)
 {
     return ms9132_read_sfr_data(udev, addr, data);
 }
 
-s32 ms91xx_write_sfr(struct usb_device* udev, u16 addr, u8 value)
+static s32 ms91xx_write_sfr(struct usb_device* udev, u16 addr, u8 value)
 {
     return ms9132_write_sfr_data(udev, addr, value);
 }
 
-s32 ms9132_mod_bits(struct usb_device* udev, u16 addr, u8 value, u8 mask)
+static s32 ms9132_mod_bits(struct usb_device* udev, u16 addr, u8 value, u8 mask)
 {
     u8 reg;
     s32 ret;
@@ -568,7 +568,7 @@ s32 ms9132_mod_bits(struct usb_device* udev, u16 addr, u8 value, u8 mask)
     return ms9132_xdata_write_byte(udev, addr, reg);
 }
 
-s32 ms9132_get_edid(struct usb_device* udev, misctiming_t* timing, u8 detail_count, 
+static s32 ms9132_get_edid(struct usb_device* udev, misctiming_t* timing, u8 detail_count,
     u8 chip_id, u8 port_type, u8 sdram_type, u8 block, u8* buf, u32 len)
 {
     s32 ret = 0;
@@ -609,7 +609,7 @@ s32 ms9132_get_edid(struct usb_device* udev, misctiming_t* timing, u8 detail_cou
 }
 
 
-s32 ms9132_get_hpd_status(struct usb_device* udev, u32* status)
+static s32 ms9132_get_hpd_status(struct usb_device* udev, u32* status)
 {
     int rtn;
     u8  stat;
@@ -627,7 +627,7 @@ out:
     return rtn;
 }
 
-s32 ms9132_set_video_in_info(struct usb_device* udev, u16 width, u16 height, u8 color, u8 byte_sel)
+static s32 ms9132_set_video_in_info(struct usb_device* udev, u16 width, u16 height, u8 color, u8 byte_sel)
 {
     struct ms9132_hid_video hid;
 
@@ -643,7 +643,7 @@ s32 ms9132_set_video_in_info(struct usb_device* udev, u16 width, u16 height, u8 
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_set_video_out_info(struct usb_device* udev, u8 index, u8 color, u16 width, u16 height)
+static s32 ms9132_set_video_out_info(struct usb_device* udev, u8 index, u8 color, u16 width, u16 height)
 {
     struct ms9132_hid_video hid;
     
@@ -659,7 +659,7 @@ s32 ms9132_set_video_out_info(struct usb_device* udev, u8 index, u8 color, u16 w
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_trigger_frame(struct usb_device* udev, u8 index, u8 delay)
+static s32 ms9132_trigger_frame(struct usb_device* udev, u8 index, u8 delay)
 {
     struct ms9132_hid_video hid;
   
@@ -672,7 +672,7 @@ s32 ms9132_trigger_frame(struct usb_device* udev, u8 index, u8 delay)
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_set_trans_mode(struct usb_device* udev, u8 mode, u8* param, u8 param_cnt)
+static s32 ms9132_set_trans_mode(struct usb_device* udev, u8 mode, u8* param, u8 param_cnt)
 {
     struct ms9132_hid_video hid;
     
@@ -708,7 +708,7 @@ s32 ms9132_set_trans_mode(struct usb_device* udev, u8 mode, u8* param, u8 param_
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_set_trans_enable(struct usb_device* udev, u8 enable)
+static s32 ms9132_set_trans_enable(struct usb_device* udev, u8 enable)
 {
     struct ms9132_hid_video hid;
     
@@ -720,7 +720,7 @@ s32 ms9132_set_trans_enable(struct usb_device* udev, u8 enable)
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_set_screen_enable(struct usb_device* udev, u8 enable, u8 chip_id, u8 port_type, u8 sdram_type)
+static s32 ms9132_set_screen_enable(struct usb_device* udev, u8 enable, u8 chip_id, u8 port_type, u8 sdram_type)
 {
     int ret;
     u8 data;
@@ -777,7 +777,7 @@ s32 ms9132_set_screen_enable(struct usb_device* udev, u8 enable, u8 chip_id, u8 
     return ms9132_xdata_write_byte(udev, addr, data);
 }
 
-s32 ms9132_set_video_enable(struct usb_device* udev, u8 enable)
+static s32 ms9132_set_video_enable(struct usb_device* udev, u8 enable)
 {
     struct ms9132_hid_video hid;
     
@@ -789,7 +789,7 @@ s32 ms9132_set_video_enable(struct usb_device* udev, u8 enable)
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_set_power_enable(struct usb_device* udev, u8 enable)
+static s32 ms9132_set_power_enable(struct usb_device* udev, u8 enable)
 {
     struct ms9132_hid_video hid;
     
@@ -802,7 +802,7 @@ s32 ms9132_set_power_enable(struct usb_device* udev, u8 enable)
     return ms9132_hid_report(udev, 1, &hid, sizeof(hid));
 }
 
-s32 ms9132_get_mode_vic(u16 width, u16 height, u8 rate, u8* vic)
+static s32 ms9132_get_mode_vic(u16 width, u16 height, u8 rate, u8* vic)
 {
     int i;
     s32 rtn = -1;
@@ -819,12 +819,12 @@ s32 ms9132_get_mode_vic(u16 width, u16 height, u8 rate, u8* vic)
     return rtn;
 }
 
-u8 ms9132_get_trans_bulk_ep(void)
+static u8 ms9132_get_trans_bulk_ep(void)
 {
     return (u8)MS9132_TRNAS_BULK_EP;
 }
 
-s32 ms9132_xdata_write_byte(struct usb_device* udev, u16 addr, u8 data)
+static s32 ms9132_xdata_write_byte(struct usb_device* udev, u16 addr, u8 data)
 {
     struct ms9132_hid_write_data_byte wdata;
 
@@ -837,12 +837,12 @@ s32 ms9132_xdata_write_byte(struct usb_device* udev, u16 addr, u8 data)
     return ms9132_hid_report(udev, 1, &wdata, sizeof(wdata));
 }
 
-s32 ms9132_xdata_read_byte(struct usb_device* udev, u16 addr, u8* data)
+static s32 ms9132_xdata_read_byte(struct usb_device* udev, u16 addr, u8* data)
 {
     return ms9132_read_xdata_once(udev, addr, data, 1);
 }
 
-s32 ms9132_current_frame_index(struct usb_device* udev, u8* index)
+static s32 ms9132_current_frame_index(struct usb_device* udev, u8* index)
 {
     s32 ret;
     u8 reg = 0;
@@ -1086,7 +1086,7 @@ const struct msdisp_hal_id ms6021_id =
     .idProduct = MSDISP_6021_PRODUCT
 };
 
-const struct msdisp_hal_funcs ms91xx_funcs = {
+static const struct msdisp_hal_funcs ms91xx_funcs = {
     .get_edid = ms9132_get_edid,
     .get_hpd_status = ms9132_get_hpd_status,
     .set_video_in_info = ms9132_set_video_in_info,

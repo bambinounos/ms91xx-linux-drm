@@ -34,6 +34,8 @@
 #include <linux/shmem_fs.h>
 #include <linux/vmalloc.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
 #include <drm/drm_cache.h>
 
 #if KERNEL_VERSION(6, 13, 0) <= LINUX_VERSION_CODE
@@ -104,18 +106,23 @@ static bool msdisp_drm_was_called_by_mutter(void)
 	return strcmp(task_comm, "gnome-shell") == 0;
 }
 
-static bool msdisp_drm_gem_object_use_import_attach(struct drm_gem_object *obj)
+static bool msdisp_sg_table_has_valid_pages(const struct sg_table *sgt,
+					    size_t min_bytes)
 {
-	if (!obj || !obj->import_attach) {
+	struct scatterlist *s;
+	size_t total = 0;
+	unsigned int i;
+
+	if (!sgt || !sgt->sgl || sgt->orig_nents == 0)
 		return false;
+
+	for_each_sg(sgt->sgl, s, sgt->orig_nents, i) {
+		if (!s || !sg_page(s))
+			return false;
+		total += s->length;
 	}
 
-	/* amdgpu does not implement the optional .vmap dma-buf op, so
-	 * dma_buf_vmap() below returns -EINVAL for its buffers. Fall back to the
-	 * page/sg_table path for that exporter, where the buffer is vmap'd from
-	 * its page array instead. */
-	return obj->import_attach->dmabuf->owner &&
-	       strcmp(obj->import_attach->dmabuf->owner->name, "amdgpu") != 0;
+	return total >= min_bytes;
 }
 
 uint32_t msdisp_drm_gem_object_handle_lookup(struct drm_file *filp,
@@ -137,16 +144,23 @@ uint32_t msdisp_drm_gem_object_handle_lookup(struct drm_file *filp,
 	return it_handle;
 }
 
-struct msdisp_drm_gem_object *msdisp_drm_gem_alloc_object(struct drm_device *dev,
-					      size_t size)
+static struct msdisp_drm_gem_object *
+msdisp_drm_gem_alloc_object_internal(struct drm_device *dev, size_t size,
+				     bool is_private)
 {
 	struct msdisp_drm_gem_object *obj;
+
+	size = PAGE_ALIGN(size);
+	if (!size)
+		return NULL;
 
 	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
 	if (obj == NULL)
 		return NULL;
 
-	if (drm_gem_object_init(dev, &obj->base, size) != 0) {
+	if (is_private) {
+		drm_gem_private_object_init(dev, &obj->base, size);
+	} else if (drm_gem_object_init(dev, &obj->base, size) != 0) {
 		kfree(obj);
 		return NULL;
 	}
@@ -167,6 +181,12 @@ struct msdisp_drm_gem_object *msdisp_drm_gem_alloc_object(struct drm_device *dev
 	mutex_init(&obj->pages_lock);
 
 	return obj;
+}
+
+struct msdisp_drm_gem_object *msdisp_drm_gem_alloc_object(struct drm_device *dev,
+					      size_t size)
+{
+	return msdisp_drm_gem_alloc_object_internal(dev, size, false);
 }
 
 static int msdisp_drm_gem_create(struct drm_file *file,
@@ -264,10 +284,12 @@ int msdisp_drm_gem_fault(struct vm_fault *vmf)
 
 	page_offset = (vmf->address - vma->vm_start) >> PAGE_SHIFT;
 
-	if (!obj->pages)
+	if (!obj->pages || page_offset >= (obj->base.size >> PAGE_SHIFT))
 		return VM_FAULT_SIGBUS;
 
 	page = obj->pages[page_offset];
+	if (!page)
+		return VM_FAULT_SIGBUS;
 	ret = vm_insert_page(vma, vmf->address, page);
 	switch (ret) {
 	case -EAGAIN:
@@ -338,56 +360,202 @@ static void msdisp_drm_unpin_pages(struct msdisp_drm_gem_object *obj)
 	mutex_unlock(&obj->pages_lock);
 }
 
-int msdisp_drm_gem_vmap(struct msdisp_drm_gem_object *obj)
+static int msdisp_drm_gem_try_dma_buf_vmap(struct msdisp_drm_gem_object *obj)
 {
-	int page_count = DIV_ROUND_UP(obj->base.size, PAGE_SIZE);
+	struct dma_buf *dmabuf;
 	int ret;
 
-	if (msdisp_drm_gem_object_use_import_attach(&obj->base)) {
-#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
-		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
-#elif KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
-		struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(NULL);
-#endif
+	if (!obj || !obj->base.import_attach || !obj->base.import_attach->dmabuf)
+		return -EINVAL;
 
+	dmabuf = obj->base.import_attach->dmabuf;
+#if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
+	{
+		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
 #if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
-		ret = dma_buf_vmap_unlocked(obj->base.import_attach->dmabuf, &map);
-		if (ret)
-			return -ENOMEM;
-		obj->vmapping = map.vaddr;
-		obj->vmap_is_iomem = map.is_iomem;
-#elif KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
-		ret = dma_buf_vmap(obj->base.import_attach->dmabuf, &map);
-		if (ret)
-			return -ENOMEM;
-		obj->vmapping = map.vaddr;
-		obj->vmap_is_iomem = map.is_iomem;
+		ret = dma_buf_vmap_unlocked(dmabuf, &map);
 #else
-		obj->vmapping = dma_buf_vmap(obj->base.import_attach->dmabuf);
+		ret = dma_buf_vmap(dmabuf, &map);
+#endif
+		if (ret || iosys_map_is_null(&map))
+			return ret ? ret : -ENOMEM;
+		obj->vmapping = map.is_iomem ? (void __force *)map.vaddr_iomem : map.vaddr;
+		obj->vmap_is_iomem = map.is_iomem;
+		obj->used_dma_buf_vmap = true;
+		return 0;
+	}
+#elif KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(EL8)
+	{
+		struct dma_buf_map map = DMA_BUF_MAP_INIT_VADDR(NULL);
+
+		ret = dma_buf_vmap(dmabuf, &map);
+		if (ret || dma_buf_map_is_null(&map))
+			return ret ? ret : -ENOMEM;
+		obj->vmapping = map.is_iomem ? (void __force *)map.vaddr_iomem : map.vaddr;
+		obj->vmap_is_iomem = map.is_iomem;
+		obj->used_dma_buf_vmap = true;
+		return 0;
+	}
+#else
+	obj->vmapping = dma_buf_vmap(dmabuf);
+	if (!obj->vmapping)
+		return -ENOMEM;
+	obj->vmap_is_iomem = false;
+	obj->used_dma_buf_vmap = true;
+	return 0;
+#endif
+}
+
+static int msdisp_drm_gem_import_populate_pages(struct msdisp_drm_gem_object *obj)
+{
+	struct dma_buf_attachment *attach = obj->base.import_attach;
+	struct sg_table *sgt = obj->sg;
+	bool mapped_here = false;
+	int npages, i, ret;
+
+	if (!attach || !attach->dmabuf)
+		return -EINVAL;
+
+	if (obj->pages)
+		return 0;
+
+	if (!sgt) {
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+		sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+#else
+		sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+#endif
+		if (IS_ERR(sgt))
+			return PTR_ERR(sgt);
+		mapped_here = true;
+	}
+
+	/* Exporters such as nv_dmabuf in CDMM (CoherentGPUMemoryMode="driver")
+	 * or PFN-only vidmem mode intentionally leave sg_page(s) == NULL.
+	 * Reject those cleanly so we never dereference NULL struct page* and
+	 * Wayland compositors fall back to dumb buffers. */
+	if (!msdisp_sg_table_has_valid_pages(sgt, attach->dmabuf->size)) {
+		if (mapped_here) {
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+#else
+			dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+#endif
+		}
+		return -EOPNOTSUPP;
+	}
+
+	npages = DIV_ROUND_UP(attach->dmabuf->size, PAGE_SIZE);
+	obj->pages = kvmalloc_array(npages, sizeof(struct page *), GFP_KERNEL);
+	if (!obj->pages) {
+		if (mapped_here) {
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+#else
+			dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+#endif
+		}
+		return -ENOMEM;
+	}
+
+#if KERNEL_VERSION(5, 12, 0) <= LINUX_VERSION_CODE || defined(EL8)
+	ret = drm_prime_sg_to_page_array(sgt, obj->pages, npages);
+#else
+	ret = drm_prime_sg_to_page_addr_arrays(sgt, obj->pages, NULL, npages);
+#endif
+	if (ret) {
+		kvfree(obj->pages);
+		obj->pages = NULL;
+		if (mapped_here) {
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+			dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+#else
+			dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+#endif
+		}
+		return ret;
+	}
+
+	for (i = 0; i < npages; i++) {
+		if (!obj->pages[i]) {
+			kvfree(obj->pages);
+			obj->pages = NULL;
+			if (mapped_here) {
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+				dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+#else
+				dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+#endif
+			}
+			return -EOPNOTSUPP;
+		}
+	}
+
+	obj->sg = sgt;
+	return 0;
+}
+
+int msdisp_drm_gem_vmap(struct msdisp_drm_gem_object *obj)
+{
+	int page_count;
+	int ret;
+
+	if (!obj)
+		return -EINVAL;
+
+	if (obj->vmapping)
+		return 0;
+
+	if (obj->base.import_attach) {
+		/* Always try the exporter's native dma_buf_vmap first regardless of
+		 * dmabuf->owner (built-in ARM64 SoC drivers have owner == NULL and
+		 * use Write-Combined mappings; nvidia_drm maps vidmem/sysmem with
+		 * is_iomem=true). Only fall back to sg_table + page-array vmap when
+		 * the exporter lacks .vmap (e.g. amdgpu, nv_dmabuf sysmem). */
+		ret = msdisp_drm_gem_try_dma_buf_vmap(obj);
+		if (ret == 0)
+			return 0;
+
+		ret = msdisp_drm_gem_import_populate_pages(obj);
+		if (ret)
+			return ret;
+
+		page_count = DIV_ROUND_UP(obj->base.import_attach->dmabuf->size, PAGE_SIZE);
+		obj->vmapping = vmap(obj->pages, page_count, VM_MAP, PAGE_KERNEL);
 		if (!obj->vmapping)
 			return -ENOMEM;
-#endif
+
+		obj->vmap_is_iomem = false;
+		obj->used_dma_buf_vmap = false;
 		return 0;
 	}
 
+	page_count = DIV_ROUND_UP(obj->base.size, PAGE_SIZE);
 	ret = msdisp_drm_pin_pages(obj);
 	if (ret)
 		return ret;
 
-	obj->vmapping = vmap(obj->pages, page_count, 0, PAGE_KERNEL);
-	if (!obj->vmapping)
+	obj->vmapping = vmap(obj->pages, page_count, VM_MAP, PAGE_KERNEL);
+	if (!obj->vmapping) {
+		msdisp_drm_unpin_pages(obj);
 		return -ENOMEM;
+	}
+	obj->vmap_is_iomem = false;
+	obj->used_dma_buf_vmap = false;
 	return 0;
 }
 
 void msdisp_drm_gem_vunmap(struct msdisp_drm_gem_object *obj)
 {
-	if (msdisp_drm_gem_object_use_import_attach(&obj->base)) {
+	if (!obj || !obj->vmapping)
+		return;
+
+	if (obj->used_dma_buf_vmap && obj->base.import_attach) {
 #if KERNEL_VERSION(5, 18, 0) <= LINUX_VERSION_CODE
 		struct iosys_map map = IOSYS_MAP_INIT_VADDR(NULL);
 
 		if (obj->vmap_is_iomem)
-			iosys_map_set_vaddr_iomem(&map, obj->vmapping);
+			iosys_map_set_vaddr_iomem(&map, (void __iomem *)obj->vmapping);
 		else
 			iosys_map_set_vaddr(&map, obj->vmapping);
 
@@ -401,7 +569,7 @@ void msdisp_drm_gem_vunmap(struct msdisp_drm_gem_object *obj)
 		struct dma_buf_map map;
 
 		if (obj->vmap_is_iomem)
-			dma_buf_map_set_vaddr_iomem(&map, obj->vmapping);
+			dma_buf_map_set_vaddr_iomem(&map, (void __iomem *)obj->vmapping);
 		else
 			dma_buf_map_set_vaddr(&map, obj->vmapping);
 
@@ -410,15 +578,41 @@ void msdisp_drm_gem_vunmap(struct msdisp_drm_gem_object *obj)
 		dma_buf_vunmap(obj->base.import_attach->dmabuf, obj->vmapping);
 #endif
 		obj->vmapping = NULL;
+		obj->vmap_is_iomem = false;
+		obj->used_dma_buf_vmap = false;
 		return;
 	}
 
-	if (obj->vmapping) {
-		vunmap(obj->vmapping);
-		obj->vmapping = NULL;
-	}
+	vunmap(obj->vmapping);
+	obj->vmapping = NULL;
+	obj->vmap_is_iomem = false;
 
-	msdisp_drm_unpin_pages(obj);
+	if (!obj->base.import_attach)
+		msdisp_drm_unpin_pages(obj);
+}
+
+void msdisp_drm_gem_sync_cpu_read(struct msdisp_drm_gem_object *obj)
+{
+	struct dma_buf_attachment *attach;
+
+	if (!obj)
+		return;
+
+	attach = obj->base.import_attach;
+	if (!attach || obj->used_dma_buf_vmap)
+		return;
+
+#if defined(CONFIG_X86)
+	if (obj->pages) {
+		drm_clflush_pages(obj->pages,
+				  DIV_ROUND_UP(attach->dmabuf->size, PAGE_SIZE));
+	}
+#else
+	if (obj->sg) {
+		dma_sync_sg_for_cpu(attach->dev, obj->sg->sgl,
+				    obj->sg->orig_nents, DMA_FROM_DEVICE);
+	}
+#endif
 }
 
 void msdisp_drm_gem_free_object(struct drm_gem_object *gem_obj)
@@ -525,14 +719,72 @@ struct sg_table *msdisp_drm_prime_get_sg_table(struct drm_gem_object *obj)
 	#endif
 }
 
+struct drm_gem_object *msdisp_drm_gem_prime_import(struct drm_device *dev,
+						   struct dma_buf *dma_buf)
+{
+	struct dma_buf_attachment *attach;
+	struct msdisp_drm_gem_object *obj;
+	int ret;
+
+#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE || defined(EL8)
+	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
+		struct drm_gem_object *same_obj = dma_buf->priv;
+
+		if (same_obj->dev == dev) {
+			drm_gem_object_get(same_obj);
+			return same_obj;
+		}
+	}
+#endif
+
+	attach = dma_buf_attach(dma_buf, dev->dev);
+	if (IS_ERR(attach))
+		return ERR_CAST(attach);
+
+	get_dma_buf(dma_buf);
+
+	obj = msdisp_drm_gem_alloc_object_internal(dev, dma_buf->size, true);
+	if (!obj) {
+		dma_buf_detach(dma_buf, attach);
+		dma_buf_put(dma_buf);
+		return ERR_PTR(-ENOMEM);
+	}
+
+	obj->base.import_attach = attach;
+#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE || defined(EL8)
+	obj->resv = dma_buf->resv;
+#endif
+
+	/* Verify CPU readability upfront (either via exporter .vmap or via a
+	 * struct-page-backed sg_table). If the buffer is GPU-private without
+	 * .vmap or struct pages (e.g. nv_dmabuf CDMM vidmem), fail import here
+	 * with -EOPNOTSUPP so Mutter/KWin/wlroots activate their native dumb-buffer
+	 * copy path instead of failing silently inside plane_atomic_update. */
+	ret = msdisp_drm_gem_vmap(obj);
+	if (ret) {
+#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+		DRM_DEBUG_PRIME("PRIME import lacks CPU mapping (ret=%d), falling back\n", ret);
+#else
+		drm_dbg_prime(dev, "PRIME import lacks CPU mapping (ret=%d), falling back\n", ret);
+#endif
+		msdisp_drm_gem_free_object(&obj->base);
+		return ERR_PTR(ret);
+	}
+
+	return &obj->base;
+}
+
 struct drm_gem_object *msdisp_drm_prime_import_sg_table(struct drm_device *dev,
 			   struct dma_buf_attachment *attach,
 			   struct sg_table *sg)
 {
 	struct msdisp_drm_gem_object *obj;
-	int npages;
+	int npages, ret;
 
-	obj = msdisp_drm_gem_alloc_object(dev, attach->dmabuf->size);
+	if (!msdisp_sg_table_has_valid_pages(sg, attach->dmabuf->size))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	obj = msdisp_drm_gem_alloc_object_internal(dev, attach->dmabuf->size, true);
 	if (!obj)
 		return ERR_PTR(-ENOMEM);
 
@@ -549,10 +801,14 @@ struct drm_gem_object *msdisp_drm_prime_import_sg_table(struct drm_device *dev,
 	}
 
 #if KERNEL_VERSION(5, 12, 0) <= LINUX_VERSION_CODE || defined(EL8)
-	drm_prime_sg_to_page_array(sg, obj->pages, npages);
+	ret = drm_prime_sg_to_page_array(sg, obj->pages, npages);
 #else
-	drm_prime_sg_to_page_addr_arrays(sg, obj->pages, NULL, npages);
+	ret = drm_prime_sg_to_page_addr_arrays(sg, obj->pages, NULL, npages);
 #endif
+	if (ret) {
+		msdisp_drm_gem_free_object(&obj->base);
+		return ERR_PTR(ret);
+	}
 	obj->sg = sg;
 
 	return &obj->base;

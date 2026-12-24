@@ -15,6 +15,7 @@
 
 #include <linux/version.h>
 #include <linux/vmalloc.h>
+#include <linux/io.h>
 #if KERNEL_VERSION(5, 16, 0) <= LINUX_VERSION_CODE
 #include <drm/drm_vblank.h>
 #include <drm/drm_damage_helper.h>
@@ -84,7 +85,7 @@ static struct msdisp_drm_pipeline* get_pipeline_by_crtc(struct drm_crtc* crtc)
 	return pipeline;
 }
 
-void msdisp_crtc_update_event(struct drm_crtc *crtc)
+static void msdisp_crtc_update_event(struct drm_crtc *crtc)
 {
 	struct drm_device* dev = crtc->dev;
 	struct msdisp_drm_pipeline* pipeline = get_pipeline_by_crtc(crtc);
@@ -111,7 +112,7 @@ static void msdisp_drm_crtc_destroy(struct drm_crtc *crtc)
 	kfree(crtc);
 }
 
-void msdisp_drm_crtc_atomic_flush(struct drm_crtc *crtc, 
+static void msdisp_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(RPI) || defined(EL8)
 	struct msdisp_atomic_state *state
 #else
@@ -122,7 +123,7 @@ void msdisp_drm_crtc_atomic_flush(struct drm_crtc *crtc,
 	msdisp_crtc_update_event(crtc);
 }
 
-int msdisp_drm_crtc_atomic_check(struct drm_crtc *crtc, 
+static int msdisp_drm_crtc_atomic_check(struct drm_crtc *crtc,
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(RPI) || defined(EL8)
 	struct msdisp_atomic_state *state
 #else
@@ -153,7 +154,7 @@ int msdisp_drm_crtc_atomic_check(struct drm_crtc *crtc,
 	return drm_atomic_add_affected_planes(crtc_state->state, crtc);
 }
 
-void msdisp_drm_crtc_atomic_enable(struct drm_crtc *crtc, 
+static void msdisp_drm_crtc_atomic_enable(struct drm_crtc *crtc,
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(RPI) || defined(EL8)
 	struct msdisp_atomic_state *state
 #else
@@ -204,7 +205,7 @@ out:
 #endif
 }
 
-void msdisp_drm_crtc_atomic_disable(struct drm_crtc *crtc, 
+static void msdisp_drm_crtc_atomic_disable(struct drm_crtc *crtc,
 #if KERNEL_VERSION(5, 11, 0) <= LINUX_VERSION_CODE || defined(RPI) || defined(EL8)
 	struct msdisp_atomic_state *state
 #else
@@ -274,17 +275,76 @@ static const struct drm_crtc_funcs msdisp_drm_crtc_funcs = {
 #endif
 };
 
-static int msdisp_drm_handle_damage(struct msdisp_drm_framebuffer *efb, struct msdisp_drm_pipeline *pipeline)
+static int msdisp_drm_handle_damage(struct msdisp_drm_framebuffer *efb,
+				    struct msdisp_drm_pipeline *pipeline,
+				    const struct drm_plane_state *old_state,
+				    const struct drm_plane_state *new_state)
 {
-	struct drm_framebuffer* fb = &efb->base;
-	struct msdisp_usb_hal* usb_hal = pipeline->usb_hal;
-	u8* src;
-	int len;
+	struct drm_framebuffer *fb = &efb->base;
+	struct msdisp_usb_hal *usb_hal = pipeline->usb_hal;
+	u8 *src = (u8 *)(efb->obj->vmapping);
+	int len = fb->pitches[0] * fb->height;
 
-	src = (u8*)(efb->obj->vmapping);
-	len = fb->pitches[0] * fb->height;
+#if KERNEL_VERSION(5, 0, 0) <= LINUX_VERSION_CODE || defined(EL8)
+	if (old_state && new_state &&
+	    fb->format->format != DRM_FORMAT_NV12 &&
+	    fb->format->format != DRM_FORMAT_YUV420) {
+		struct drm_atomic_helper_damage_iter iter;
+		struct drm_rect clip;
+		struct drm_rect merged;
+		int clip_cnt = 0;
+		int ret = 0;
 
-	return usb_hal->funcs->update_frame(usb_hal, src, fb->pitches[0], len, fb->format->format, 0);
+		if (!drm_atomic_helper_damage_merged(old_state, new_state, &merged))
+			return 0;
+
+		/* Count individual damage clips; if a handful of disjoint small
+		 * regions changed (e.g. top-bar clock + terminal cursor), copy
+		 * each clip individually to avoid reading megabytes of unchanged
+		 * pixels across non-cached ARM64 __iomem mappings. */
+		drm_atomic_helper_damage_iter_init(&iter, old_state, new_state);
+		drm_atomic_for_each_plane_damage(&iter, &clip) {
+			clip_cnt++;
+			if (clip_cnt > 16)
+				break;
+		}
+
+		if (clip_cnt > 0 && clip_cnt <= 16) {
+			drm_atomic_helper_damage_iter_init(&iter, old_state, new_state);
+			drm_atomic_for_each_plane_damage(&iter, &clip) {
+				int x1 = max_t(int, 0, clip.x1);
+				int y1 = max_t(int, 0, clip.y1);
+				int x2 = min_t(int, fb->width, clip.x2);
+				int y2 = min_t(int, fb->height, clip.y2);
+
+				if (x1 >= x2 || y1 >= y2)
+					continue;
+
+				ret = usb_hal->funcs->update_frame(usb_hal, src,
+								   fb->pitches[0], len,
+								   fb->format->format, 0,
+								   efb->obj->vmap_is_iomem,
+								   x1, y1, x2, y2);
+				if (ret)
+					return ret;
+			}
+			return 0;
+		}
+
+		return usb_hal->funcs->update_frame(usb_hal, src, fb->pitches[0], len,
+						    fb->format->format, 0,
+						    efb->obj->vmap_is_iomem,
+						    max_t(int, 0, merged.x1),
+						    max_t(int, 0, merged.y1),
+						    min_t(int, fb->width, merged.x2),
+						    min_t(int, fb->height, merged.y2));
+	}
+#endif
+
+	return usb_hal->funcs->update_frame(usb_hal, src, fb->pitches[0], len,
+					    fb->format->format, 0,
+					    efb->obj->vmap_is_iomem,
+					    0, 0, fb->width, fb->height);
 }
 
 static void msdisp_drm_plane_atomic_update(struct drm_plane *plane,
@@ -338,7 +398,7 @@ static void msdisp_drm_plane_atomic_update(struct drm_plane *plane,
 	drm_framebuffer_get(&efb->base);
 
 	if (!efb->obj->vmapping) {
-		if (msdisp_drm_gem_vmap(efb->obj) == -ENOMEM) {
+		if (msdisp_drm_gem_vmap(efb->obj)) {
 			dev_err(dev->dev, "Failed to map scanout buffer\n");
 			stat->vmap_fail++;
 			goto err_fb;
@@ -361,21 +421,44 @@ static void msdisp_drm_plane_atomic_update(struct drm_plane *plane,
 		}
 	}
 
-	/* When the buffer is mapped through our own page array rather than the
-	 * exporter's .vmap, the exporter's begin_cpu_access() cannot invalidate a
-	 * mapping it does not know about, so nothing invalidates our cache lines
-	 * before we read the GPU's writes. Without this the image is stale but
-	 * self-consistent: correct while static, torn during motion. */
-	if (import_attach && efb->obj->pages) {
-		drm_clflush_pages(efb->obj->pages,
-				  DIV_ROUND_UP(efb->obj->base.size, PAGE_SIZE));
-	}
+	/* Synchronize CPU caches when reading via a local page-array vmap
+	 * (clflush on x86, dma_sync_sg_for_cpu on ARM/ARM64). */
+	msdisp_drm_gem_sync_cpu_read(efb->obj);
 
 	if (pipeline->dump_fb_flag) {
-        msdisp_common_save_buf_to_bmp(efb->obj->vmapping, fb->width, fb->height, fb->format->cpp[0], NULL, pipeline->dump_fb_filename);
-        pipeline->dump_fb_flag = 0;
-        dev_info(dev->dev, "msdisp finished save raw fb data to file:%s\n", pipeline->dump_fb_filename);
-    }
+		u32 cpp = fb->format->cpp[0];
+		size_t row_len = (size_t)fb->width * cpp;
+
+		if (efb->obj->vmap_is_iomem || fb->pitches[0] != row_len) {
+			u8 *dump_buf = vzalloc(row_len * fb->height);
+
+			if (dump_buf) {
+				unsigned int row;
+
+				for (row = 0; row < fb->height; row++) {
+					const u8 *row_src = (const u8 *)efb->obj->vmapping +
+							    (size_t)row * fb->pitches[0];
+					if (efb->obj->vmap_is_iomem)
+						memcpy_fromio(dump_buf + row * row_len,
+							      (const void __iomem *)row_src,
+							      row_len);
+					else
+						memcpy(dump_buf + row * row_len,
+						       row_src, row_len);
+				}
+				msdisp_common_save_buf_to_bmp(dump_buf, fb->width,
+							      fb->height, cpp, NULL,
+							      pipeline->dump_fb_filename);
+				vfree(dump_buf);
+			}
+		} else {
+			msdisp_common_save_buf_to_bmp(efb->obj->vmapping, fb->width,
+						      fb->height, cpp, NULL,
+						      pipeline->dump_fb_filename);
+		}
+		pipeline->dump_fb_flag = 0;
+		dev_info(dev->dev, "msdisp finished save raw fb data to file:%s\n", pipeline->dump_fb_filename);
+	}
 
 	mutex_lock(&pipeline->hal_lock);
 	lock_flag = 1;
@@ -385,7 +468,7 @@ static void msdisp_drm_plane_atomic_update(struct drm_plane *plane,
 		goto end_cpu_access;
 	}
 
-	if (msdisp_drm_handle_damage(efb, pipeline)) {
+	if (msdisp_drm_handle_damage(efb, pipeline, old_state, plane->state)) {
 		stat->handle_fail++;
 	}
 
@@ -513,14 +596,18 @@ static void msdisp_drm_cursor_plane_atomic_update(struct drm_plane *plane,
 			}
 		}
 
-		if (import_attach && efb->obj->pages)
-			drm_clflush_pages(efb->obj->pages, DIV_ROUND_UP(efb->obj->base.size, PAGE_SIZE));
+		msdisp_drm_gem_sync_cpu_read(efb->obj);
 
 		width = fb->width;
 		height = fb->height;
 
 		if (width <= 64 && height <= 64) {
-			if (width == 64 && height == 64 && fb->pitches[0] == 64 * 4) {
+			/* On ARM64, iomem mappings (such as nvidia_drm's MT_DEVICE_nGnRnE
+			 * pgprot_noncached PRIME vmap) fault on unaligned accesses and are
+			 * slow for per-pixel alpha bounds scanning, so always stage iomem
+			 * cursor bitmaps into normal cached RAM via memcpy_fromio(). */
+			if (!efb->obj->vmap_is_iomem &&
+			    width == 64 && height == 64 && fb->pitches[0] == 64 * 4) {
 				mutex_lock(&pipeline->hal_lock);
 				usb_hal = pipeline->usb_hal;
 				if (usb_hal)
@@ -530,9 +617,16 @@ static void msdisp_drm_cursor_plane_atomic_update(struct drm_plane *plane,
 				cursor_buf = kzalloc(64 * 64 * 4, GFP_KERNEL);
 				if (cursor_buf) {
 					for (y = 0; y < height; y++) {
-						memcpy(cursor_buf + y * 64 * 4,
-						       (u8 *)vmapping + y * fb->pitches[0],
-						       width * 4);
+						const u8 *row_src = (const u8 *)vmapping +
+								    y * fb->pitches[0];
+						if (efb->obj->vmap_is_iomem)
+							memcpy_fromio(cursor_buf + y * 64 * 4,
+								      (const void __iomem *)row_src,
+								      width * 4);
+						else
+							memcpy(cursor_buf + y * 64 * 4,
+							       row_src,
+							       width * 4);
 					}
 					mutex_lock(&pipeline->hal_lock);
 					usb_hal = pipeline->usb_hal;

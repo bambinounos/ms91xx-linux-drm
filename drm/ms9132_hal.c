@@ -29,7 +29,7 @@
 #include "usb_hal_interface.h"
 #include "usb_hal_dev.h"
 
-int ms9132_hal_get_hpd_status(struct msdisp_usb_hal* usb_hal, unsigned int* status)
+static int ms9132_hal_get_hpd_status(struct msdisp_usb_hal* usb_hal, unsigned int* status)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -37,7 +37,7 @@ int ms9132_hal_get_hpd_status(struct msdisp_usb_hal* usb_hal, unsigned int* stat
     return usb_hal_get_hpd_status(hal, status);
 }
 
-int ms9132_hal_get_edid(struct msdisp_usb_hal* usb_hal, int block, unsigned char* buf, unsigned int len)
+static int ms9132_hal_get_edid(struct msdisp_usb_hal* usb_hal, int block, unsigned char* buf, unsigned int len)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -45,7 +45,7 @@ int ms9132_hal_get_edid(struct msdisp_usb_hal* usb_hal, int block, unsigned char
     return usb_hal_get_edid(hal, block, buf, len);
 }
 
-int ms9132_hal_mode_valid(struct msdisp_usb_hal* usb_hal, int width, int height, int rate)
+static int ms9132_hal_mode_valid(struct msdisp_usb_hal* usb_hal, int width, int height, int rate)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -61,7 +61,7 @@ int ms9132_hal_mode_valid(struct msdisp_usb_hal* usb_hal, int width, int height,
 	return (0 == rtn) ? MODE_OK : MODE_BAD;
 }
 
-int ms9132_hal_enable(struct msdisp_usb_hal* usb_hal, int width, int height, int rate, unsigned int fourcc)
+static int ms9132_hal_enable(struct msdisp_usb_hal* usb_hal, int width, int height, int rate, unsigned int fourcc)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -93,7 +93,7 @@ int ms9132_hal_enable(struct msdisp_usb_hal* usb_hal, int width, int height, int
     return usb_hal_enable(hal, &hal_mode, fourcc);
 }
 
-int ms9132_hal_disable(struct msdisp_usb_hal* usb_hal)
+static int ms9132_hal_disable(struct msdisp_usb_hal* usb_hal)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -101,15 +101,18 @@ int ms9132_hal_disable(struct msdisp_usb_hal* usb_hal)
     return usb_hal_disable(hal);
 }
 
-int ms9132_hal_update_frame(struct msdisp_usb_hal* usb_hal, u8* buf, int pitch, u32 len, unsigned int fourcc, int try_lock)
+static int ms9132_hal_update_frame(struct msdisp_usb_hal* usb_hal, u8* buf, int pitch,
+                                   u32 len, unsigned int fourcc, int try_lock,
+                                   bool is_iomem, int x1, int y1, int x2, int y2)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
 
-    return usb_hal_update_frame(hal, buf, pitch, len, fourcc, try_lock);
+    return usb_hal_update_frame_damage(hal, buf, pitch, len, fourcc, try_lock,
+                                       is_iomem, x1, y1, x2, y2);
 }
 
-int ms9132_hal_get_custom_cea_vic(struct msdisp_usb_hal* usb_hal, u8* buf, int size, int* cnt)
+static int ms9132_hal_get_custom_cea_vic(struct msdisp_usb_hal* usb_hal, u8* buf, int size, int* cnt)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -146,7 +149,7 @@ int ms9132_hal_get_custom_cea_vic(struct msdisp_usb_hal* usb_hal, u8* buf, int s
     return 0;
 }
 
-int ms9132_hal_cursor_set(struct msdisp_usb_hal* usb_hal, u8* buf)
+static int ms9132_hal_cursor_set(struct msdisp_usb_hal* usb_hal, u8* buf)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -154,7 +157,7 @@ int ms9132_hal_cursor_set(struct msdisp_usb_hal* usb_hal, u8* buf)
     return usb_hal_cursor_set(hal, buf);   
 }
 
-int ms9132_hal_cursor_move(struct msdisp_usb_hal* usb_hal, int x, int y)
+static int ms9132_hal_cursor_move(struct msdisp_usb_hal* usb_hal, int x, int y)
 {
     struct msdisp_usb_device* msdisp_usb = (struct msdisp_usb_device *)usb_hal->private;
     struct usb_hal* hal = msdisp_usb->hal;
@@ -162,7 +165,7 @@ int ms9132_hal_cursor_move(struct msdisp_usb_hal* usb_hal, int x, int y)
     return usb_hal_cursor_move(hal, x, y);
 }
 
-struct msdisp_usb_hal_funcs ms9132_hal_funcs = {
+static struct msdisp_usb_hal_funcs ms9132_hal_funcs = {
     .get_hpd_status = ms9132_hal_get_hpd_status,
     .get_edid = ms9132_hal_get_edid,
     .mode_valid = ms9132_hal_mode_valid,

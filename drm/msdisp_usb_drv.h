@@ -37,4 +37,7 @@ struct msdisp_usb_device {
     struct usb_hal* hal;
 };
 
+void parser_custom_mode(void);
+void msdisp_usb_add_custom_mode(struct msdisp_usb_device* usb_dev);
+
 #endif

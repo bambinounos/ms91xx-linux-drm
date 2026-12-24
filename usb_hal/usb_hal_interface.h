@@ -93,6 +93,9 @@ int usb_hal_enable(struct usb_hal* hal, struct usb_hal_video_mode* mode, u32 fou
 int usb_hal_disable(struct usb_hal* hal);
 int usb_hal_is_disabled(struct usb_hal* hal);
 int usb_hal_update_frame(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 fourcc, int try_lock);
+int usb_hal_update_frame_iomem(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 fourcc, int try_lock, bool is_iomem);
+int usb_hal_update_frame_damage(struct usb_hal* hal, u8* buf, int pitch, u32 len, u32 fourcc, int try_lock, bool is_iomem, int x1, int y1, int x2, int y2);
+bool usb_hal_find_valid_pixman(u8* buf, int stride, int len);
 int usb_hal_cursor_set(struct usb_hal* usb_hal, u8* buf);
 int usb_hal_cursor_move(struct usb_hal* usb_hal, int x, int y);
 int usb_hal_is_support_fourcc(u32 fourcc);
@@ -105,6 +108,8 @@ void usb_hal_resume_gpio(struct usb_hal* hal);
 void usb_hal_read_custom_timing(struct usb_hal* hal);
 void usb_hal_suspend(struct usb_hal* hal);
 void usb_hal_resume(struct usb_hal* hal, bool is_reset);
+void usb_hal_sysfs_init(struct usb_interface *interface);
+void usb_hal_sysfs_exit(struct usb_interface *interface);
 
 
 #endif

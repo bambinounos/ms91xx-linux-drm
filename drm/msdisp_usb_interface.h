@@ -29,7 +29,9 @@ struct msdisp_usb_hal_funcs
     int (*mode_valid)(struct msdisp_usb_hal* usb_hal, int width, int height, int rate);
     int (*enable)(struct msdisp_usb_hal* usb_hal, int width, int height, int rate, unsigned int fourcc);
     int (*disable)(struct msdisp_usb_hal* usb_hal);
-    int (*update_frame)(struct msdisp_usb_hal* usb_hal, u8* buf, int pitch, u32 len, unsigned int fourcc, int try_lock);
+    int (*update_frame)(struct msdisp_usb_hal* usb_hal, u8* buf, int pitch, u32 len,
+                        unsigned int fourcc, int try_lock, bool is_iomem,
+                        int x1, int y1, int x2, int y2);
     int (*get_custom_cea_vic)(struct msdisp_usb_hal* usb_hal, u8* buf, int size, int* cnt);
     int (*cursor_set)(struct msdisp_usb_hal* usb_hal, u8* buf);
     int (*cursor_move)(struct msdisp_usb_hal* usb_hal, int x, int y);

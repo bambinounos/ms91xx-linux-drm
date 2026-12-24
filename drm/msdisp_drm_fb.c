@@ -164,7 +164,7 @@ msdisp_drm_framebuffer_init(struct drm_device *dev,
 	return drm_framebuffer_init(dev, &efb->base, &msdisp_drmfb_funcs);
 }
 
-int msdisp_drm_fb_get_bpp(uint32_t format)
+static int msdisp_drm_fb_get_bpp(uint32_t format)
 {
 	const struct drm_format_info *info = drm_format_info(format);
 
@@ -184,11 +184,18 @@ struct drm_framebuffer *msdisp_drm_fb_user_fb_create(
 	struct drm_gem_object *obj;
 	struct msdisp_drm_framebuffer *efb;
 	int ret;
-	uint32_t size;
+	u64 min_size;
 	int bpp = msdisp_drm_fb_get_bpp(mode_cmd->pixel_format);
 
 	if (bpp != 32) {
 		dev_err(dev->dev, "Unsupported bpp (%d)\n", bpp);
+		return ERR_PTR(-EINVAL);
+	}
+
+	if (mode_cmd->width == 0 || mode_cmd->height == 0 ||
+	    mode_cmd->pitches[0] < mode_cmd->width * 4) {
+		dev_err(dev->dev, "Invalid fb geometry width:%u height:%u pitch:%u\n",
+			mode_cmd->width, mode_cmd->height, mode_cmd->pitches[0]);
 		return ERR_PTR(-EINVAL);
 	}
 
@@ -199,12 +206,13 @@ struct drm_framebuffer *msdisp_drm_fb_user_fb_create(
 	if (obj == NULL)
 		return ERR_PTR(-ENOENT);
 
-	size = mode_cmd->offsets[0] + mode_cmd->pitches[0] * mode_cmd->height;
-	size = ALIGN(size, PAGE_SIZE);
+	min_size = (u64)mode_cmd->offsets[0] +
+		   (u64)mode_cmd->pitches[0] * (mode_cmd->height - 1) +
+		   (u64)mode_cmd->width * 4;
 
-	if (size > obj->size) {
-		dev_err(dev->dev, "object size not sufficient for fb %d %zu %u %d %d\n",
-			  size, obj->size, mode_cmd->offsets[0],
+	if (min_size > obj->size) {
+		dev_err(dev->dev, "object size not sufficient for fb %llu %zu %u %d %d\n",
+			  min_size, obj->size, mode_cmd->offsets[0],
 			  mode_cmd->pitches[0], mode_cmd->height);
 		goto err_no_mem;
 	}
