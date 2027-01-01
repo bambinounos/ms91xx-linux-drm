@@ -124,7 +124,8 @@ static ssize_t usb_hal_custom_mode_store(struct device* dev, struct device_attri
 {
 	struct usb_hal* usb_hal = usb_intf_device_to_hal_func(dev);
 	char *ori, *start, *cur;
-	int added = 0;
+	struct usb_hal_video_mode modes[USB_HAL_MAX_CUSTOM_MODE];
+	int added = 0, i;
 
 	if (!usb_hal)
 		return -ENODEV;
@@ -133,16 +134,14 @@ static ssize_t usb_hal_custom_mode_store(struct device* dev, struct device_attri
 	if (!ori)
 		return -ENOMEM;
 
-	strim(ori);
-	if (strcmp(ori, "clear") == 0 || strcmp(ori, "none") == 0) {
+	start = strim(ori);
+	if (strcmp(start, "clear") == 0 || strcmp(start, "none") == 0) {
 		usb_hal_clear_custom_modes(usb_hal);
 		kfree(ori);
 		msdisp_usb_notify_hotplug(dev);
 		return count;
 	}
 
-	usb_hal_clear_custom_modes(usb_hal);
-	start = ori;
 	while ((cur = strsep(&start, ",")) != NULL) {
 		int width = 0, height = 0, rate = 0, vic = 0;
 		char trailing = 0;
@@ -157,13 +156,23 @@ static ssize_t usb_hal_custom_mode_store(struct device* dev, struct device_attri
 			kfree(ori);
 			return -EINVAL;
 		}
-		if (usb_hal_add_custom_mode(usb_hal, width, height, rate, (unsigned char)vic) == 0)
-			added++;
+		if (added == ARRAY_SIZE(modes)) {
+			kfree(ori);
+			return -ERANGE;
+		}
+		modes[added++] = (struct usb_hal_video_mode) {
+			.width = width, .height = height, .rate = rate, .vic = vic,
+		};
 	}
 
 	kfree(ori);
 	if (added == 0)
 		return -EINVAL;
+
+	usb_hal_clear_custom_modes(usb_hal);
+	for (i = 0; i < added; ++i)
+		usb_hal_add_custom_mode(usb_hal, modes[i].width, modes[i].height,
+					modes[i].rate, modes[i].vic);
 
 	msdisp_usb_notify_hotplug(dev);
 	return count;
