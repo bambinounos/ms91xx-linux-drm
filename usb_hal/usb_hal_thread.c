@@ -568,14 +568,20 @@ static int usb_hal_dev_send_frame(struct usb_hal_dev* usb_dev, struct urb* data_
 	start_time = ktime_get();
 	real_ret = usb_hal_send_bulk_chunks(usb_dev, data_urb, ep);
 
+	ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, ep), zero_msg, 0, &snd_len, 2000);
+	if (ret) {
+		dev_err_ratelimited(&udev->dev, "send zero msg failed: %d\n", ret);
+		if (!real_ret)
+			real_ret = ret;
+	}
 	if (!real_ret) {
 		usb_dev->stat.send_success++;
+	} else {
+		/* A failed partial transfer invalidates the cached damage baseline. */
+		mutex_lock(&usb_dev->usb_buf.mutex);
+		usb_hal_full_rects(usb_dev);
+		mutex_unlock(&usb_dev->usb_buf.mutex);
 	}
-
-    ret = usb_bulk_msg(udev, usb_sndbulkpipe(udev, ep), zero_msg, 0, &snd_len, 2000);
-    if (ret) {
-        dev_err(&udev->dev, "send zero msg failed! ret=%d\n", ret);
-    }
 	end_time = ktime_get();
 
 	elapsed_ms = ktime_to_ms(ktime_sub(end_time, start_time));
@@ -667,21 +673,20 @@ static void usb_hal_dev_do_update(struct usb_hal_dev* usb_dev, struct urb* data_
 	if (0 == usb_dev->first_buf_send) {
 		struct usb_hal* hal = usb_dev->hal;
 		ret = hal_dev->funcs->set_video_enable(udev, 1);
-    	if (ret) {
-        	dev_err(&udev->dev, "start video failed! rtn = %d\n", ret);
-		}
+		if (!ret)
+			ret = hal_dev->funcs->set_screen_enable(udev, 1, hal->chip_id,
+							       hal->port_type, hal->sdram_type);
 
-		ret = hal_dev->funcs->set_screen_enable(udev, 1, hal->chip_id, hal->port_type, hal->sdram_type);
-    	if (ret) {
-        	dev_err(&udev->dev, "stop screen failed! rtn = %d\n", ret);
-    	}
-
+		/* Keep the next update full-sized even if unmuting failed. */
 		mutex_lock(&usb_dev->usb_buf.mutex);
-		usb_dev->first_buf_send = 1;
+		usb_dev->first_buf_send = !ret;
 		usb_hal_full_rects(usb_dev);
 		mutex_unlock(&usb_dev->usb_buf.mutex);
-		
-		dev_info(&udev->dev, "start video success!\n");
+
+		if (ret)
+			dev_err_ratelimited(&udev->dev, "video enable failed: %d\n", ret);
+		else
+			dev_info(&udev->dev, "start video success!\n");
 	}
 out:
 	return;
@@ -794,14 +799,19 @@ static void usb_hal_state_machine(struct usb_hal_dev* usb_dev, struct urb* data_
 		}
 	}
 
-	if (USB_HAL_DEV_STATE_ENABLED != usb_dev->state) return;
-	if (!bupdate && READ_ONCE(usb_dev->has_valid_frame)) {
-		current_time = ktime_get();	
+	if (USB_HAL_DEV_STATE_ENABLED != usb_dev->state) {
+		atomic_set(&usb_dev->mouse_moving, 0);
+		return;
+	}
+	if (!bupdate) {
+		current_time = ktime_get();
 		if (1 == atomic_cmpxchg(&usb_dev->mouse_moving, 1, 0)) {
+			if (READ_ONCE(usb_dev->has_valid_frame))
 				bupdate = true;
-		} 
+		}
 
-		if (!bupdate && usb_hal_idle_refresh_ms > 0) {
+		if (!bupdate && READ_ONCE(usb_dev->has_valid_frame) &&
+		    usb_hal_idle_refresh_ms > 0) {
 			if ((ktime_to_ms(ktime_sub(current_time, usb_dev->update_time))) >= usb_hal_idle_refresh_ms) {
 				int idx;
 
