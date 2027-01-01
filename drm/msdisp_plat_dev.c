@@ -18,9 +18,6 @@
 #include <linux/limits.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
-#if KERNEL_VERSION(5, 9, 0) <= LINUX_VERSION_CODE || defined(EL8)
-#include <linux/iommu.h>
-#endif
 
 #include "msdisp_plat_drv.h"
 #include "msdisp_plat_dev.h"
@@ -58,24 +55,6 @@ int msdisp_platform_device_probe(struct platform_device *pdev)
 {
 	struct drm_device *dev;
 
-#if KERNEL_VERSION(5, 9, 0) <= LINUX_VERSION_CODE || defined(EL8)
-#if IS_ENABLED(CONFIG_IOMMU_API) && defined(CONFIG_INTEL_IOMMU)
-	struct dev_iommu iommu;
-#endif
-#endif
-
-/* Intel-IOMMU workaround: platform-bus unsupported, force ID-mapping */
-#if IS_ENABLED(CONFIG_IOMMU_API) && defined(CONFIG_INTEL_IOMMU)
-#if KERNEL_VERSION(5, 9, 0) <= LINUX_VERSION_CODE || defined(EL8)
-	memset(&iommu, 0, sizeof(iommu));
-	iommu.priv = (void *)-1;
-	pdev->dev.iommu = &iommu;
-#else
-#define INTEL_IOMMU_DUMMY_DOMAIN                ((void *)-1)
-	pdev->dev.archdata.iommu = INTEL_IOMMU_DUMMY_DOMAIN;
-#endif
-#endif
-
 	dev = msdisp_drm_device_create(&pdev->dev);
 	if (IS_ERR_OR_NULL(dev))
 		goto err_free;
@@ -104,4 +83,3 @@ int msdisp_platform_device_remove(struct platform_device *pdev)
 	return 0;
 }
 #endif
-

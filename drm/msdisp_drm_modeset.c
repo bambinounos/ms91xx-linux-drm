@@ -295,8 +295,14 @@ static int msdisp_drm_handle_damage(struct msdisp_drm_framebuffer *efb,
 		int clip_cnt = 0;
 		int ret = 0;
 
-		if (!drm_atomic_helper_damage_merged(old_state, new_state, &merged))
-			return 0;
+		if (!drm_atomic_helper_damage_merged(old_state, new_state, &merged)) {
+			/* X11/fbdev commits may carry no damage clips: do not drop the frame. */
+			return usb_hal->funcs->update_frame(usb_hal, src,
+							   fb->pitches[0], len,
+							   fb->format->format, 0,
+							   efb->obj->vmap_is_iomem,
+							   0, 0, fb->width, fb->height);
+		}
 
 		/* Count individual damage clips; if a handful of disjoint small
 		 * regions changed (e.g. top-bar clock + terminal cursor), copy

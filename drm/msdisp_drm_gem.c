@@ -662,8 +662,7 @@ int msdisp_drm_gem_mmap_offset(struct drm_file *file,
 	struct drm_gem_object *obj;
 	int ret = 0;
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
-	/* struct_mutex was removed from drm_device in 7.0; GEM has internal locking */
+#ifdef MSDISP_HAS_STRUCT_MUTEX
 	mutex_lock(&dev->struct_mutex);
 #endif
 	obj = drm_gem_object_lookup(file, handle);
@@ -686,7 +685,7 @@ int msdisp_drm_gem_mmap_offset(struct drm_file *file,
  out:
 	drm_gem_object_put(&gobj->base);
  unlock:
-#if LINUX_VERSION_CODE < KERNEL_VERSION(7, 0, 0)
+#ifdef MSDISP_HAS_STRUCT_MUTEX
 	mutex_unlock(&dev->struct_mutex);
 #endif
 	return ret;
@@ -726,7 +725,7 @@ struct drm_gem_object *msdisp_drm_gem_prime_import(struct drm_device *dev,
 	struct msdisp_drm_gem_object *obj;
 	int ret;
 
-#if KERNEL_VERSION(5, 4, 0) <= LINUX_VERSION_CODE || defined(EL8)
+#ifdef MSDISP_HAS_PRIME_EXPORT_CHECK
 	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
 		struct drm_gem_object *same_obj = dma_buf->priv;
 
@@ -813,4 +812,3 @@ struct drm_gem_object *msdisp_drm_prime_import_sg_table(struct drm_device *dev,
 
 	return &obj->base;
 }
-

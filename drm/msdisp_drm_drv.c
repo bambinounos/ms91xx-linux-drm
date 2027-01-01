@@ -205,10 +205,6 @@ static int msdisp_drm_init(struct msdisp_drm_device *msdisp)
 		mutex_init(&msdisp->pipeline[i].hal_lock);
 	}
 
-	timer_setup(&msdisp->vblank_timer, msidsip_drm_timer_func, 0);
-	msdisp->vblank_timer.expires = (jiffies + msecs_to_jiffies(msdisp_drm_vblank_timer_ms));
-	add_timer(&msdisp->vblank_timer);
- 
 	ret = msdisp_drm_modeset_init(dev);
 	if (ret) {
 		goto err;
@@ -229,6 +225,8 @@ static int msdisp_drm_init(struct msdisp_drm_device *msdisp)
 	if (ret)
 		goto err;
 
+	timer_setup(&msdisp->vblank_timer, msidsip_drm_timer_func, 0);
+	mod_timer(&msdisp->vblank_timer, jiffies + msecs_to_jiffies(msdisp_drm_vblank_timer_ms));
 	drm_kms_helper_poll_init(dev);
 
 err:
@@ -286,6 +284,17 @@ void *__devm_drm_dev_alloc(struct device *parent, struct drm_driver *driver,
 				       offsetof(type, member)))
 #endif
 
+static void msdisp_drm_stop_workers(struct msdisp_drm_device *msdisp)
+{
+	drm_kms_helper_poll_fini(&msdisp->drm);
+#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
+	timer_shutdown_sync(&msdisp->vblank_timer);
+#else
+	/* Only the callback itself rearms this timer. */
+	del_timer_sync(&msdisp->vblank_timer);
+#endif
+}
+
 struct drm_device *msdisp_drm_device_create(struct device *parent)
 {
     struct msdisp_drm_device *msdisp_drm = NULL;
@@ -296,15 +305,13 @@ struct drm_device *msdisp_drm_device_create(struct device *parent)
 	    msdisp_drm_initial_pipeline_count > MSDISP_DRM_MAX_PIPELINE_CNT) {
 		printk("%s: Valid pipeline range is 1..%d, module param is:%d\n",
 		       __func__, MSDISP_DRM_MAX_PIPELINE_CNT, msdisp_drm_initial_pipeline_count);
-		return NULL;
+		return ERR_PTR(-EINVAL);
 	}
 
 	msdisp_drm = devm_drm_dev_alloc(parent, &driver, struct msdisp_drm_device, drm);
 
-    if(NULL == msdisp_drm) {
-        dev_err(parent, "alloc msdisp drm device failed!\n");
-        return NULL;
-    }
+	if (IS_ERR(msdisp_drm))
+		return ERR_CAST(msdisp_drm);
 
     drm = &msdisp_drm->drm;
 	msdisp_drm->pipeline_cnt = msdisp_drm_initial_pipeline_count;
@@ -326,8 +333,10 @@ struct drm_device *msdisp_drm_device_create(struct device *parent)
 
 
 	ret = drm_dev_register(drm, 0);
-	if (ret)
+	if (ret) {
+		msdisp_drm_stop_workers(msdisp_drm);
 		goto err_free;
+	}
 
 	/* Vendor driver never registered a generic fbdev/fbcon client, so
 	 * nothing ever created /dev/fb0 or bound the text console to this
@@ -357,17 +366,13 @@ int msdisp_drm_device_remove(struct drm_device *drm)
 	int i;
 	struct msdisp_drm_device* msdisp_drm = to_msdisp_drm(drm);
 
+	msdisp_drm_stop_workers(msdisp_drm);
+	msdisp_drm_sysfs_exit(msdisp_drm);
+	drm_dev_unplug(drm);
+
 	for (i = 0; i < msdisp_drm->pipeline_cnt; i++) {
 		(void)kfifo_free(&msdisp_drm->pipeline[i].fifo);
 	}
-
-#if KERNEL_VERSION(6, 2, 0) <= LINUX_VERSION_CODE
-	timer_delete(&msdisp_drm->vblank_timer);
-#else
-	del_timer(&msdisp_drm->vblank_timer);
-#endif
-	msdisp_drm_sysfs_exit(msdisp_drm);
-	drm_dev_unplug(drm);
 
 	return 0;
 }
