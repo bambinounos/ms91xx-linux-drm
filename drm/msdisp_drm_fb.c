@@ -375,7 +375,7 @@ int msdisp_drm_fbdev_probe(struct drm_fb_helper *fb_helper,
 		    sizes->surface_bpp);
 
 	format = drm_driver_legacy_fb_format(dev, sizes->surface_bpp, sizes->surface_depth);
-#if KERNEL_VERSION(6, 18, 0) <= LINUX_VERSION_CODE
+#ifdef MSDISP_HAS_DUMB_CLIENT_BUFFER
 	buffer = drm_client_buffer_create_dumb(client, sizes->surface_width,
 					       sizes->surface_height, format);
 #else

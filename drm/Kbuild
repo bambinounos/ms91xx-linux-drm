@@ -6,3 +6,14 @@ obj-m := usbdisp_drm.o usbdisp_usb.o
 
 ccflags-y := -isystem include/drm -I$(HAL_PATH) $(CFLAGS) $(EL8FLAG) $(RPIFLAG)
 CFLAGS_usbdisp_usb.o += -I$(HAL_PATH)
+
+# Distribution kernels backport DRM API changes independently.
+ifneq ($(shell grep -s -w drm_gem_is_prime_exported_dma_buf $(srctree)/include/drm/drm_prime.h),)
+CFLAGS_msdisp_drm_gem.o += -DMSDISP_HAS_PRIME_EXPORT_CHECK
+endif
+ifneq ($(shell grep -s -E "struct[[:space:]]+mutex[[:space:]]+struct_mutex;" $(srctree)/include/drm/drm_device.h),)
+CFLAGS_msdisp_drm_gem.o += -DMSDISP_HAS_STRUCT_MUTEX
+endif
+ifneq ($(shell grep -s -w drm_client_buffer_create_dumb $(srctree)/include/drm/drm_client.h),)
+CFLAGS_msdisp_drm_fb.o += -DMSDISP_HAS_DUMB_CLIENT_BUFFER
+endif
