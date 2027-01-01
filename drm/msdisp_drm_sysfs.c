@@ -117,6 +117,12 @@ static const struct attribute_group* attr_groups [] = {
 	NULL
 };
 
+static void msdisp_pipeline_release(struct device *dev)
+{
+	/* The pipeline is embedded in the DRM allocation. */
+	drm_dev_put(dev_get_drvdata(dev));
+}
+
 static int do_init_device(struct device* dev, struct device* parent, int index)
 {
 	int ret;
@@ -144,6 +150,9 @@ void msdisp_drm_sysfs_init(struct msdisp_drm_device * msdisp_drm)
 
 	for (i = 0; i < msdisp_drm->pipeline_cnt; i++) {
 		dev = &msdisp_drm->pipeline[i].dev;
+		drm_dev_get(&msdisp_drm->drm);
+		dev->release = msdisp_pipeline_release;
+		dev_set_drvdata(dev, &msdisp_drm->drm);
 		ret = do_init_device(dev, msdisp_drm->drm.dev, i);
 		msdisp_drm->pipeline[i].dev_init = ((0 == ret) ? 1 : 0);
 	}
@@ -158,8 +167,7 @@ void msdisp_drm_sysfs_exit(struct msdisp_drm_device * msdisp_drm)
 		dev = &msdisp_drm->pipeline[i].dev;
 		if (msdisp_drm->pipeline[i].dev_init) {
 			device_del(dev);
-		} else {
-			put_device(dev);
 		}
+		put_device(dev);
 	}
 }

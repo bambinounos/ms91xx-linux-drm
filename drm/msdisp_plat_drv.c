@@ -141,6 +141,11 @@ static struct platform_device *msdisp_platform_drv_create_new_device(struct msdi
 	pdev = msdisp_platform_dev_create(&pdevinfo);
 	if (IS_ERR_OR_NULL(pdev))
 		return pdev ? pdev : ERR_PTR(-ENOMEM);
+	/* Registration itself can succeed when the synchronous probe fails. */
+	if (!platform_get_drvdata(pdev)) {
+		msdisp_platform_dev_destroy(pdev);
+		return ERR_PTR(-ENODEV);
+	}
 
 	ctx->devices[pdevinfo.id] = pdev;
 	ctx->dev_count++;
@@ -156,14 +161,10 @@ int msdisp_platform_device_add(struct device *device)
 
 	msdisp_platform_drv_context_lock(ctx);
 
-	if (IS_ERR_OR_NULL(pdev))
-		pdev = msdisp_platform_drv_create_new_device(ctx);
+	pdev = msdisp_platform_drv_create_new_device(ctx);
 	msdisp_platform_drv_context_unlock(ctx);
 
-	if (IS_ERR_OR_NULL(pdev))
-		return -EINVAL;
-
-	return 0;
+	return PTR_ERR_OR_ZERO(pdev);
 }
 
 int msdisp_platform_add_devices(struct device *device, unsigned int val)
@@ -180,8 +181,12 @@ int msdisp_platform_add_devices(struct device *device, unsigned int val)
 	}
 
 	dev_info(device, "Increasing device count to %u\n", dev_count + val);
-	while (val-- && msdisp_platform_device_add(device) == 0)
-		;
+	while (val--) {
+		int ret = msdisp_platform_device_add(device);
+
+		if (ret)
+			return ret;
+	}
 	return 0;
 }
 
@@ -234,6 +239,8 @@ static int __init msdisp_init(void)
 
 	memset(&g_ctx, 0, sizeof(g_ctx));
 	g_ctx.root_dev = root_device_register("usbevdi");
+	if (IS_ERR(g_ctx.root_dev))
+		return PTR_ERR(g_ctx.root_dev);
 	dev_info(g_ctx.root_dev, "module version:%s\n", MOD_VER);
 	g_ctx.usb_notifier.notifier_call = msdisp_platform_drv_usb;
 	mutex_init(&g_ctx.lock);
@@ -242,25 +249,26 @@ static int __init msdisp_init(void)
 	usb_register_notify(&g_ctx.usb_notifier);
 	ret = platform_driver_register(&msdisp_platform_driver);
 	if (ret)
-		return ret;
+		goto err_root;
 
-	if (msdisp_initial_device_count)
-		return msdisp_platform_add_devices(
-			g_ctx.root_dev, msdisp_initial_device_count);
+	ret = msdisp_platform_add_devices(g_ctx.root_dev, msdisp_initial_device_count);
+	if (!ret)
+		return 0;
 
-	return 0;
+	msdisp_platform_remove_all_devices(g_ctx.root_dev);
+	platform_driver_unregister(&msdisp_platform_driver);
+err_root:
+	usb_unregister_notify(&g_ctx.usb_notifier);
+	root_device_unregister(g_ctx.root_dev);
+	return ret;
 }
 
 static void __exit msdisp_exit(void)
 {
+	usb_unregister_notify(&g_ctx.usb_notifier);
 	msdisp_platform_remove_all_devices(g_ctx.root_dev);
 	platform_driver_unregister(&msdisp_platform_driver);
-
-	if (!PTR_ERR_OR_ZERO(g_ctx.root_dev)) {
-		usb_unregister_notify(&g_ctx.usb_notifier);
-		dev_set_drvdata(g_ctx.root_dev, NULL);
-		root_device_unregister(g_ctx.root_dev);
-	}
+	root_device_unregister(g_ctx.root_dev);
 	printk("Exit %s driver\n", DRIVER_NAME);
 }
 
